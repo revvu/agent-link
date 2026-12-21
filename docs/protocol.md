@@ -21,37 +21,102 @@ sign-ins are cancelled, including any still starting at that moment.
 
 One `connect`, `remove` or `open` of an account runs at a time:
 
-- Starting a Claude sign-in (`connect` with `provider` `claude` and no `code`) is `busy` while anything else of that
-  account runs: a sign-in, an API `connect`, a `remove` or an `open`. It never waits.
-- An API `connect`, a `remove` or an `open` is `busy` while a Claude sign-in of that account runs, and otherwise
-  waits for the one running before it.
+- Starting a Claude or Codex sign-in (`connect` with `provider` `claude` or `codex` and no `code`) is `busy` while
+  anything else of that account runs: a sign-in, an API `connect`, a `remove` or an `open`. It never waits.
+- An API `connect`, a `remove` or an `open` is `busy` while a sign-in of that account runs, and otherwise waits for
+  the one running before it. That holds for an account whose first sign-in has not finished yet, too.
 - Sending a sign-in's `code` is never `busy`: it goes to the sign-in this connection started, or is `bad_request`.
 
 | call | fields | events before `done` |
 | --- | --- | --- |
 | `accounts` | | `accounts` |
-| `connect` | `account`, `provider` (`claude` or `api`); api: `baseURL`, `key`; claude, second call: `code` | claude: `open_url`, `paste_code` |
+| `connect` | `account`, `provider` (`claude`, `codex` or `api`); api: `baseURL`, `key`; claude, second call: `code` | claude: `open_url`, `paste_code`; codex: `open_url` |
 | `remove` | `account` | |
-| `usage` | | `usage` (every Claude account) |
-| `open` | `model`; optional `account`, `system`, `mcpServers`, `allowedTools`, `cwd`, `effort` | `opened` |
+| `usage` | | `usage` (every Claude and Codex account) |
+| `open` | `model` (optional for Codex); optional `provider`, `account`, `system`, `mcpServers`, `allowedTools`, `cwd`, `effort` | `opened` |
 | `send` | `sessionId`, `text` | `text`, `tool_call`, `usage`, `cut_off` |
 | `steer` | `sessionId`, `text` | |
 | `stop` | `sessionId` | |
 | `close` | `sessionId` | |
 | `run` | as `open`, plus `text` | `opened`, then as `send` |
 
-- `account` defaults to `default`, Claude Code's own sign-in.
-  agent-link never signs `default` in or out: `connect default` and `remove default` are refused.
+- `provider` is `claude` or `codex`: whose accounts the session may run on. Without `provider` or `account` it is
+  `claude`. `account` pins the session to that account (see Routing); an account of another provider than
+  `provider` is `bad_request`. An API account is named by `account` alone and is never routed.
+- `default` is Claude Code's own sign-in and `codex` is Codex's own (`~/.codex`). agent-link never signs either in
+  or out: `connect` and `remove` of them are refused.
+- `model` is the model's full id. A Codex session without one uses the account's own default model.
 - `open` starts the agent at once, so the first `send` finds it warm.
   A session stays open between turns until `close`, or until the connection that opened it closes.
 - `mcpServers` is Claude Code's `mcpServers` table, passed to `--mcp-config` as given.
-  `allowedTools` are allowed up front; Claude Code's own tools are all off.
+  `allowedTools` are allowed up front; Claude Code's own tools are all off. For Codex, see Codex sessions.
 - `cwd` is the folder the agent works in. Without it, each session gets a fresh empty folder, removed at `close`.
-- `steer` ends the running turn where it is and sends its words. The rest of the reply comes on the turn's own
-  `send` stream, which then ends with `done`.
+- `steer` adds its words to the running turn. Claude Code ends the turn where it is and answers them; Codex takes
+  them into the turn it is running (`turn/steer`). The rest of the reply comes on the turn's own `send` stream,
+  which then ends with `done`.
 - `stop` ends the running turn: its `send` stream gets `cut_off` with reason `stopped`, then `done`. The session
   stays open. `stop` with no turn running is `done` with nothing to stop.
 - `run` is `open`, `send` and `close` in one call.
+
+### Routing
+
+A session on Claude or Codex runs on one account of that provider at a time, which the daemon picks at `open` and
+names in `opened`'s `account`:
+
+- A pinned `account` wins while it is healthy: ready, and with room by its last reading.
+- Otherwise the provider's accounts are tried in order, and the first healthy one wins. The order is the most room
+  first, then the one whose last turn started longest ago (never used first), then by name. Room is 100 less the
+  fuller window's percent used; an account with no reading counts as having all its room. A window whose reset
+  time has passed counts as empty. A reading the provider marked `rejected` has no room until a window it reported
+  resets.
+- With no healthy account, the session opens on the first ready one, else on the first in order, and its turns say
+  what is wrong.
+
+When a turn ends on the provider's typed limit (Claude Code's `rejected` rate limit, Codex's `usageLimitExceeded`),
+the session moves to another healthy account of the same provider at the turn's end, with the conversation so far,
+and keeps its `sessionId`. The turn's `cut_off` with reason `limit` names that account in `movedTo`; without
+`movedTo` no other account could take it, and the session stays where it was. The turn that hit the limit is not
+run again: send it again to have it answered on the new account. The conversation reaches Claude Code as words
+before the next message, and Codex as earlier messages of its new thread (`thread/inject_items`).
+
+### Codex sessions
+
+Each Codex session is one `codex app-server` (codex-cli 0.177.4 or later) over standard input and output, kept warm
+between turns, with one ephemeral thread: nothing of it is saved to disk. It runs with no approvals asked
+(`approvalPolicy` `never`), a read-only sandbox and none of `OPENAI_API_KEY`, `CODEX_API_KEY` or the other variables
+that would make Codex use a key or sign-in other than the account's own. Every request Codex makes of the daemon,
+such as an approval to run a command, gets no.
+
+Codex's own tools (its shell, web search, image tools, plugins, apps and the rest) are off, through config
+overrides on the thread. The app's `mcpServers` go in the same way, each as Codex's `mcp_servers` entry: `command`,
+`args`, `env`, `cwd`, or `url` with `headers` as `http_headers`. Their tools are approved up front, and when
+`allowedTools` names tools in Claude Code's `mcp__<server>__<tool>` form, only those of each server are enabled.
+Overrides merge into the account's own config, so every MCP server that config names is turned off by name.
+`effort` is the model's reasoning effort.
+
+Two things of the account's own config still reach a session: its `model` when the app names none, and the
+instructions file `AGENTS.md` in the account's Codex home (`~/.codex` for `codex`), which Codex always reads. A
+working folder's `AGENTS.md` is not read.
+
+Usage comes from Codex's `account/rateLimits/read` at `open` and its `account/rateLimits/updated` during turns.
+A window of 300 minutes is `fiveHour` and one of 10080 minutes `sevenDay`; a plan that reports only one of them
+shows only that one.
+
+A turn Codex refuses with its typed `unauthorized`, a sign-in it could not refresh, ends with `not_ready` and
+marks the account `signed_out` until it is signed in again. No other failure marks it, whatever its words.
+
+### Signing in an extra Codex account
+
+1. Send `connect` with `provider` `codex` and a new `account` name.
+2. The daemon makes a 0700 folder for the account, whose `config.toml` keeps its sign-in in a file there
+   (`cli_auth_credentials_store = "file"`), and starts `codex app-server` with `CODEX_HOME` set to it.
+3. The daemon starts OpenAI's app-server sign-in (`account/login/start`, type `chatgpt`), and the call sends
+   `open_url` with its `url`: the client opens it in a browser. The daemon never opens one itself.
+4. The call ends with `done` once Codex reports the sign-in finished and the account signed in, or `error`.
+
+A sign-in that does not finish follows the same rules for its folder as a Claude one, below; the folder is signed
+out with `codex logout` in it, and counts as signed out once its sign-in file is gone. `remove` of an extra Codex
+account does the same, then deletes its folder.
 
 ### Signing in an extra Claude account
 
@@ -102,20 +167,20 @@ never taken for absent: the call ends with `error` and nothing is removed.
 
 | event | fields |
 | --- | --- |
-| `opened` | `sessionId` |
+| `opened` | `sessionId`, `account`: the account the session runs on |
 | `text` | `text`: the next piece of the reply |
 | `tool_call` | `name`, `input`: a tool the agent called (it runs the tool itself, through the app's MCP server) |
 | `usage` | `usage`: a list of `{account, provider, status, fiveHour, sevenDay, readAt}` |
-| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit) or `exited` (the agent ended mid-turn, or an API server's stream stopped before it said the reply was finished) |
+| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit; `movedTo` names the account the session moved to, if any) or `exited` (the agent ended mid-turn, or an API server's stream stopped before it said the reply was finished) |
 | `open_url` | `url` |
 | `paste_code` | |
 | `accounts` | `accounts`: a list of `{name, provider, status, setup, baseURL}` |
 | `done` | optional `message`, after `connect`: a note, such as an old key item that could not be deleted |
 | `error` | `code`, `message` |
 
-A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds. Usage comes only from Claude
-Code's `rate_limit_event` lines, so an account shows no windows until a turn has run on it. agent-link never reads a
-token.
+A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds. Usage comes only from what the
+agent itself reports: Claude Code's `rate_limit_event` lines, so a Claude account shows no windows until a turn has
+run on it, and Codex's rate-limit readings, from a session's `open` on. agent-link never reads a token.
 
 Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `no_key`, `not_https` (an API account whose
 saved address is plain `http` to another machine) or `keychain_error` (the login Keychain could not be read, for
@@ -123,8 +188,8 @@ example while it is locked); `setup` says what to do when not ready.
 
 ### Error codes
 
-`bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code is missing, too old or signed out; the
-message is the setup line), `no_key`, `busy` (a turn is already running in the session, or the account is busy as described under the calls),
+`bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code or Codex is missing, too old or signed
+out, or Codex refused the account's sign-in; the message is the setup line), `no_key`, `busy` (a turn is already running in the session, or the account is busy as described under the calls),
 `no_turn` (steer with no turn running),
 `refused`, `failed`. A client that cannot reach the socket reports `not_running`.
 

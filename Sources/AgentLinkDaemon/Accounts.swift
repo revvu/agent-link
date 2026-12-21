@@ -2,10 +2,11 @@ import AgentLink
 import Foundation
 import Security
 
-/// One account the daemon knows. Claude's account named default is always there and is Claude Code's own sign-in.
+/// One account the daemon knows. Two are always there: default, Claude Code's own sign-in, and codex, Codex's own
+/// sign-in in ~/.codex.
 public struct Account: Codable, Equatable, Sendable {
     public var name: String
-    /// "claude" or "api".
+    /// "claude", "codex" or "api".
     public var provider: String
     /// api: the OpenAI-style server's base URL.
     public var baseURL: String?
@@ -25,12 +26,21 @@ public struct Account: Codable, Equatable, Sendable {
     }
 
     public static let defaultName = "default"
+    /// Codex's own sign-in, the account Codex uses in a terminal.
+    public static let codexName = "codex"
     public var isDefault: Bool { provider == Provider.claude && name == Self.defaultName }
+    /// One of the two sign-ins agent-link finds and never signs in or out.
+    public var isBuiltIn: Bool { isDefault || (provider == Provider.codex && name == Self.codexName) }
+    /// Names an added account can never take.
+    public static let reservedNames: Set<String> = [defaultName, codexName]
 }
 
 public enum Provider {
     public static let claude = "claude"
+    public static let codex = "codex"
     public static let api = "api"
+    /// The providers whose accounts are agent sign-ins the router can choose among and move a session between.
+    public static let routed: Set<String> = [claude, codex]
 }
 
 /// The accounts file and the account folders under the agent-link home. Holds names, providers, base URLs and key
@@ -54,15 +64,29 @@ public final class AccountStore: @unchecked Sendable {
         account.isDefault ? nil : claudeFolder(account.name)
     }
 
+    /// An extra Codex account's folder, its CODEX_HOME.
+    public func codexFolder(_ name: String) -> URL {
+        home.appendingPathComponent("accounts/codex").appendingPathComponent(name)
+    }
+
+    /// The CODEX_HOME a Codex account runs with: nil for codex, so Codex uses its own ~/.codex.
+    public func codexHome(for account: Account) -> URL? {
+        account.isBuiltIn ? nil : codexFolder(account.name)
+    }
+
     /// A name is a folder name, so it is kept to lowercase letters, digits and hyphens.
     public static func validName(_ name: String) -> Bool {
         name.range(of: "^[a-z0-9][a-z0-9-]{0,31}$", options: .regularExpression) != nil
     }
 
-    /// Every account: Claude's default first, then the file's, in the order they were added. Throws when the file
-    /// is there but cannot be read, so a damaged file is never taken for an empty one and overwritten.
+    /// Every account: Claude's default first, then Codex's codex, then the file's, in the order they were added.
+    /// Throws when the file is there but cannot be read, so a damaged file is never taken for an empty one and
+    /// overwritten.
     public func list() throws -> [Account] {
-        try lock.withLock { [Account(name: Account.defaultName, provider: Provider.claude)] + (try saved()) }
+        try lock.withLock {
+            [Account(name: Account.defaultName, provider: Provider.claude),
+             Account(name: Account.codexName, provider: Provider.codex)] + (try saved())
+        }
     }
 
     public func find(_ name: String) throws -> Account? { try list().first { $0.name == name } }
@@ -126,7 +150,7 @@ enum Folders {
     }
 }
 
-/// The latest limits each Claude account reported, kept in usage.json so a restarted daemon still knows them.
+/// The latest limits each Claude and Codex account reported, kept in usage.json so a restarted daemon still knows them.
 public final class UsageStore: @unchecked Sendable {
     let file: URL
     private let lock = NSLock()
@@ -138,12 +162,13 @@ public final class UsageStore: @unchecked Sendable {
         byAccount = Dictionary(saved.map { ($0.account, $0) }, uniquingKeysWith: { $1 })
     }
 
-    /// Records one rate_limit_event. A window the event left out keeps its last reading.
+    /// Records one reading: a rate_limit_event, or Codex's rate limits. A window the reading left out keeps its last
+    /// value.
     @discardableResult
-    public func record(account: String, status: String?, fiveHour: Window?, sevenDay: Window?,
-                       at: Date = Date()) -> Usage {
+    public func record(account: String, provider: String = Provider.claude, status: String?, fiveHour: Window?,
+                       sevenDay: Window?, at: Date = Date()) -> Usage {
         lock.withLock {
-            var u = byAccount[account] ?? Usage(account: account, provider: Provider.claude)
+            var u = byAccount[account].flatMap { $0.provider == provider ? $0 : nil } ?? Usage(account: account, provider: provider)
             u.status = status ?? u.status
             u.fiveHour = fiveHour ?? u.fiveHour
             u.sevenDay = sevenDay ?? u.sevenDay
@@ -155,9 +180,14 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
-    /// Each named Claude account's latest reading; windows nil when none has been seen.
-    public func usage(for accounts: [String]) -> [Usage] {
-        lock.withLock { accounts.map { byAccount[$0] ?? Usage(account: $0, provider: Provider.claude) } }
+    /// Each account's latest reading; windows nil when none has been seen. A reading of another provider under
+    /// the same name, left from an account removed by hand, is not its.
+    public func usage(for accounts: [Account]) -> [Usage] {
+        lock.withLock {
+            accounts.map { a in
+                byAccount[a.name].flatMap { $0.provider == a.provider ? $0 : nil } ?? Usage(account: a.name, provider: a.provider)
+            }
+        }
     }
 
     /// Forgets a removed account's readings, in the file too, so a new account of the same name starts unknown.

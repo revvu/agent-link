@@ -64,9 +64,11 @@ public enum Call: String, Codable, Sendable, CaseIterable {
 public struct Request: Codable, Equatable, Sendable {
     public var id: String
     public var call: Call
-    /// connect, remove, open, run: which account. open and run default to the provider's account named default.
+    /// connect, remove, open, run: which account. On open and run it pins the session to that account while the
+    /// account is healthy; without it the router picks one of the provider's accounts.
     public var account: String?
-    /// connect: "claude" or "api".
+    /// connect: "claude", "codex" or "api". open, run: "claude" or "codex", the provider whose accounts the router
+    /// picks from when no account is named; claude when neither is given.
     public var provider: String?
     /// connect with provider api: the server's base URL, for example https://openrouter.ai/api/v1.
     public var baseURL: String?
@@ -77,12 +79,14 @@ public struct Request: Codable, Equatable, Sendable {
     /// open, run: the model's full id.
     public var model: String?
     public var system: String?
-    /// open, run: Claude Code's mcpServers table, as `--mcp-config` takes it.
+    /// open, run: Claude Code's mcpServers table, as `--mcp-config` takes it; for Codex it is turned into Codex's own
+    /// mcp_servers table.
     public var mcpServers: [String: JSONValue]?
     public var allowedTools: [String]?
     /// open, run: the folder the agent works in; a fresh empty folder when nil.
     public var cwd: String?
-    /// open, run: Claude Code's --effort (low, medium, high); its own default when nil.
+    /// open, run: Claude Code's --effort (low, medium, high), or Codex's reasoning effort; the agent's own default
+    /// when nil.
     public var effort: String?
     /// send, steer, stop, close.
     public var sessionId: String?
@@ -104,7 +108,8 @@ public struct Request: Codable, Equatable, Sendable {
 public struct AccountInfo: Codable, Equatable, Sendable {
     public var name: String
     public var provider: String
-    /// ready, signed_out, not_found or too_old for Claude; ready, no_key, not_https or keychain_error for API.
+    /// ready, signed_out, not_found or too_old for Claude and Codex; ready, no_key, not_https or keychain_error for
+    /// API.
     public var status: String
     /// What to do when not ready, as one line ("Sign in to Claude Code"); nil when ready.
     public var setup: String?
@@ -124,7 +129,8 @@ public struct Window: Codable, Equatable, Sendable {
     public init(usedPercent: Double, resetsAt: Double?) { self.usedPercent = usedPercent; self.resetsAt = resetsAt }
 }
 
-/// One account's limits as Claude Code last reported them; windows nil until a turn has reported them.
+/// One account's limits as its agent last reported them (Claude Code's rate_limit_event, Codex's rate limits);
+/// windows nil until they were reported.
 public struct Usage: Codable, Equatable, Sendable {
     public var account: String
     public var provider: String
@@ -177,6 +183,11 @@ public struct Event: Codable, Equatable, Sendable {
     public var usage: [Usage]?
     /// cut_off: stopped, limit or exited.
     public var reason: String?
+    /// opened: the account the session runs on, as the router picked it.
+    public var account: String?
+    /// cut_off with reason limit: the account the session moved to for its next turn, when one of the same provider
+    /// had room; nil when it stays where it is.
+    public var movedTo: String?
     /// error: a stable code (see docs/protocol.md).
     public var code: String?
     /// error: the sentence saying why; done after connect: a note, when there is one.
@@ -184,10 +195,11 @@ public struct Event: Codable, Equatable, Sendable {
 
     public init(id: String, event: EventKind, sessionId: String? = nil, text: String? = nil, name: String? = nil,
                 input: JSONValue? = nil, url: String? = nil, accounts: [AccountInfo]? = nil, usage: [Usage]? = nil,
-                reason: String? = nil, code: String? = nil, message: String? = nil) {
+                reason: String? = nil, account: String? = nil, movedTo: String? = nil, code: String? = nil,
+                message: String? = nil) {
         self.id = id; self.event = event; self.sessionId = sessionId; self.text = text; self.name = name
         self.input = input; self.url = url; self.accounts = accounts; self.usage = usage; self.reason = reason
-        self.code = code; self.message = message
+        self.account = account; self.movedTo = movedTo; self.code = code; self.message = message
     }
 
     public static func error(_ id: String, _ code: ErrorCode, _ message: String) -> Event {

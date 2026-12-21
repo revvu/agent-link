@@ -11,7 +11,7 @@ protocol AgentSession: AnyObject, Sendable {
     /// One turn: streams text, tool_call, usage and cut_off events for `requestID`, then done (or error).
     func send(_ text: String, requestID: String, emit: @escaping Emit) async
     /// Redirects the running turn; false when no turn runs.
-    func steer(_ text: String) -> Bool
+    func steer(_ text: String) async -> Bool
     /// Stops the running turn; false when no turn runs.
     func stop() -> Bool
     /// Marks the session closed at once, without waiting on anything: no turn starts after it, a running turn
@@ -36,6 +36,9 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     private let status: @Sendable () async -> ClaudeCodeStatus
     /// How long a stop or steer waits for the interrupted turn's result before replacing the process.
     private let interruptGrace: Duration
+    /// Earlier turns from another account, put before the first turn's words: Claude Code takes only user lines as
+    /// input, so a conversation reaches a new process as words.
+    private let preface: Guarded<String?>
 
     private struct Turn {
         var stopping = false
@@ -49,7 +52,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
 
     init(id: String, account: String, claude: String, arguments: [String], environment: [String: String],
          folder: URL, ownsFolder: Bool, usage: UsageStore, interruptGrace: Duration = .seconds(3),
-         status: @escaping @Sendable () async -> ClaudeCodeStatus) {
+         history: [HistoryEntry] = [], status: @escaping @Sendable () async -> ClaudeCodeStatus) {
         self.id = id
         self.account = account
         self.claude = claude
@@ -60,6 +63,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         self.usage = usage
         self.interruptGrace = interruptGrace
         self.status = status
+        preface = Guarded(HistoryEntry.preface(history))
         // Started now, so the first turn finds it warm.
         state = Guarded((ClaudeProcess(claude: claude, arguments: arguments, environment: environment, folder: folder), nil, false))
     }
@@ -81,7 +85,8 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
             guard !s.closed, s.turn == nil, !Task.isCancelled else { return nil }
             if s.process.hasEnded { s.process = launch() }
             s.turn = Turn()
-            s.process.write(ClaudeCode.userLine(text))
+            let first = preface.with { p -> String? in defer { p = nil }; return p }
+            s.process.write(ClaudeCode.userLine((first ?? "") + text))
             return s.process
         }
         guard var process = started else {
@@ -181,7 +186,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     }
 
     /// Refused once the turn is stopping: a stop wins over every redirect.
-    func steer(_ text: String) -> Bool {
+    func steer(_ text: String) async -> Bool {
         interrupt { turn in
             guard !turn.stopping else { return false }
             turn.steer = (turn.steer.map { $0 + "\n" } ?? "") + text
@@ -343,7 +348,7 @@ final class APISession: AgentSession, @unchecked Sendable {
         }
     }
 
-    func steer(_ text: String) -> Bool {
+    func steer(_ text: String) async -> Bool {
         let task = state.with { s -> Task<(reply: String, failure: Error?), Never>?? in
             guard s.running, !s.stopping, !s.closed else { return nil }
             s.steer = (s.steer.map { $0 + "\n" } ?? "") + text
@@ -379,5 +384,133 @@ final class APISession: AgentSession, @unchecked Sendable {
             s.steer = nil
             return s.task
         }?.cancel()
+    }
+}
+
+extension HistoryEntry {
+    /// Earlier turns as words before a new account's first message; nil when there are none.
+    static func preface(_ history: [HistoryEntry]) -> String? {
+        guard !history.isEmpty else { return nil }
+        let turns = history.map { ($0.role == .user ? "User: " : "Assistant: ") + $0.text }.joined(separator: "\n\n")
+        return "This conversation continues from another session. It went so far:\n\n" + turns
+            + "\n\n(End of the earlier conversation.)\n\n"
+    }
+}
+
+/// A session on a provider whose accounts the router chooses among (Claude, Codex): it runs on one account's
+/// session at a time and keeps the conversation's words, so that when a turn ends on the provider's typed limit it
+/// can move to another account of the same provider for the next turn, the conversation carried along. Events keep
+/// this session's id whichever account's session sent them.
+final class RoutedSession: AgentSession, @unchecked Sendable {
+    let id: String
+    let provider: String
+    /// Opens a session on another healthy account of the provider with the history given and hands it to
+    /// `install`, which takes it in or says no (the session closed meanwhile). The account moved to, or nil.
+    typealias Move = @Sendable (_ from: String, _ history: [HistoryEntry],
+                                _ install: @escaping @Sendable (AgentSession) -> Bool) async -> String?
+    private let move: Move
+    /// Told the account a turn starts on, for least-recently-used routing.
+    private let touched: @Sendable (String) -> Void
+
+    private struct State {
+        var inner: AgentSession
+        var history: [HistoryEntry] = []
+        /// The running turn's steer words, kept with its user words.
+        var steers: [String] = []
+        var closed = false
+    }
+
+    private let state: Guarded<State>
+
+    init(id: String, provider: String, inner: AgentSession, move: @escaping Move, touched: @escaping @Sendable (String) -> Void) {
+        self.id = id
+        self.provider = provider
+        self.move = move
+        self.touched = touched
+        state = Guarded(State(inner: inner))
+    }
+
+    var account: String { state.with { $0.inner.account } }
+
+    private struct Seen {
+        var reply = ""
+        var limited = false
+        var ended = false
+    }
+
+    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+        let inner = state.with { s -> AgentSession in
+            s.steers = []
+            return s.inner
+        }
+        touched(inner.account)
+        let id = self.id
+        let seen = Guarded(Seen())
+        // A limit's cut_off and the done after it are held, so the cut_off can name where the session moved.
+        await inner.send(text, requestID: requestID) { event in
+            var e = event
+            if e.sessionId != nil { e.sessionId = id }
+            let pass = seen.with { s -> Bool in
+                switch e.event {
+                case .text: s.reply += e.text ?? ""
+                case .cutOff where e.reason == "limit": s.limited = true; s.ended = true; return false
+                case .cutOff: s.ended = true
+                case .done: s.ended = true; return !s.limited
+                default: break
+                }
+                return true
+            }
+            if pass { emit(e) }
+        }
+        let result = seen.with { $0 }
+        // Only a turn that ran joins the conversation; a refused one (busy, closed) does not.
+        let history = state.with { s -> [HistoryEntry] in
+            if result.ended {
+                let words = ([text] + s.steers).joined(separator: "\n")
+                s.history.append(HistoryEntry(role: .user, text: words))
+                if !result.reply.isEmpty { s.history.append(HistoryEntry(role: .assistant, text: result.reply)) }
+            }
+            s.steers = []
+            return s.history
+        }
+        guard result.limited else { return }
+        var movedTo: String?
+        if !state.with({ $0.closed }) {
+            movedTo = await move(inner.account, history) { [state] next in
+                state.with { s -> Bool in
+                    guard !s.closed, s.inner === inner else { return false }
+                    s.inner = next
+                    return true
+                }
+            }
+            // The old account's session ends once the new one is in.
+            if movedTo != nil { inner.close() }
+        }
+        emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "limit", movedTo: movedTo))
+        emit(Event(id: requestID, event: .done, sessionId: id))
+    }
+
+    func steer(_ text: String) async -> Bool {
+        let inner = state.with { $0.inner }
+        guard await inner.steer(text) else { return false }
+        state.with { s in if s.inner === inner { s.steers.append(text) } }
+        return true
+    }
+
+    func stop() -> Bool { state.with { $0.inner }.stop() }
+
+    func beginClose() {
+        state.with { s in
+            s.closed = true
+            s.inner.beginClose()
+        }
+    }
+
+    func close() {
+        let inner = state.with { s -> AgentSession in
+            s.closed = true
+            return s.inner
+        }
+        inner.close()
     }
 }

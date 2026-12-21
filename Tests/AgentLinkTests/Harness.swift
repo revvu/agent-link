@@ -5,6 +5,7 @@ import Security
 
 let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
 let fakeClaude = fixtures.appendingPathComponent("fake-claude").path
+let fakeCodex = fixtures.appendingPathComponent("fake-codex").path
 
 /// API keys held in memory, standing in for the login Keychain; one store can serve two daemons, as the one login
 /// Keychain serves every agent-link home.
@@ -32,12 +33,16 @@ final class MemoryKeys: KeyStoring, @unchecked Sendable {
     }
 }
 
-/// A daemon on a real socket in a fresh scratch home, with the stand-in claude, and a client connected to it.
-/// The environment Claude Code would inherit sets CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN on
-/// purpose: the adapter must take them away for the default account.
+/// A daemon on a real socket in a fresh scratch home, with the stand-in claude and codex, and a client connected
+/// to it. The environment the agents would inherit sets CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
+/// CODEX_HOME and OPENAI_API_KEY on purpose: the adapters must take them away for the built-in accounts. The
+/// account named codex is the stand-in's scratch `codexHome`, signed in.
 final class Harness {
     let home: URL
     let log: URL
+    let codexLog: URL
+    /// What ~/.codex is to the stand-in codex: the account named codex's home.
+    let codexHome: URL
     let keys: MemoryKeys
     let daemon: Daemon
     let server: SocketServer
@@ -49,6 +54,10 @@ final class Harness {
         home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         log = home.appendingPathComponent("claude-log.jsonl")
+        codexLog = home.appendingPathComponent("codex-log.jsonl")
+        codexHome = home.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: codexHome.appendingPathComponent("auth.json"))
         var env = ProcessInfo.processInfo.environment
         env["CLAUDE_CONFIG_DIR"] = "/inherited/config/dir"
         env["ANTHROPIC_API_KEY"] = "sk-inherited"
@@ -56,7 +65,14 @@ final class Harness {
         // Off in the inherited environment, so only the adapter can turn auto memory off.
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         env["FAKE_CLAUDE_LOG"] = log.path
-        daemon = Daemon(home: home, claude: fakeClaude, keys: keys, interruptGrace: interruptGrace, environment: env)
+        env["CODEX_HOME"] = "/inherited/codex/home"
+        env["OPENAI_API_KEY"] = "sk-inherited-openai"
+        env["FAKE_CODEX_LOG"] = codexLog.path
+        env["FAKE_CODEX_DEFAULT_HOME"] = codexHome.path
+        // Where the daemon looks for the account named codex's sign-in file, as Codex does under HOME.
+        env["HOME"] = home.path
+        daemon = Daemon(home: home, claude: fakeClaude, codex: fakeCodex, keys: keys, interruptGrace: interruptGrace,
+                        environment: env)
         server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)
         try server.start()
         client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
@@ -81,6 +97,26 @@ final class Harness {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if logged(event).count >= count { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    /// The stand-in codex's log lines, oldest first; `method` keeps only requests of that method.
+    func codexLogged(_ event: String? = nil, method: String? = nil) -> [[String: Any]] {
+        let text = (try? String(contentsOf: codexLog, encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }.filter {
+            (event == nil || $0["event"] as? String == event) && (method == nil || $0["method"] as? String == method)
+        }
+    }
+
+    /// Waits up to `seconds` for the stand-in codex to log `count` matching lines.
+    func waitForCodex(_ event: String, method: String? = nil, count: Int = 1, seconds: Double = 10) async -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if codexLogged(event, method: method).count >= count { return true }
             try? await Task.sleep(for: .milliseconds(20))
         }
         return false

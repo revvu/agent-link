@@ -131,15 +131,24 @@ public final class AgentLinkClient: @unchecked Sendable {
     }
 
     /// Starts a session warm and gives its id.
-    public func open(model: String, system: String? = nil, account: String? = nil,
+    public func open(model: String?, system: String? = nil, account: String? = nil, provider: String? = nil,
                      mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
                      effort: String? = nil) async throws -> String {
-        let events = try await collect(Request(id: nextID(), call: .open, account: account, model: model, system: system,
-                                               mcpServers: mcpServers, allowedTools: allowedTools, cwd: cwd, effort: effort))
-        guard let id = events.first(where: { $0.event == .opened })?.sessionId else {
+        try await openSession(model: model, system: system, account: account, provider: provider, mcpServers: mcpServers,
+                              allowedTools: allowedTools, cwd: cwd, effort: effort).id
+    }
+
+    /// Starts a session warm and gives its id and the account the router picked for it.
+    public func openSession(model: String?, system: String? = nil, account: String? = nil, provider: String? = nil,
+                            mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
+                            effort: String? = nil) async throws -> (id: String, account: String?) {
+        let events = try await collect(Request(id: nextID(), call: .open, account: account, provider: provider, model: model,
+                                               system: system, mcpServers: mcpServers, allowedTools: allowedTools, cwd: cwd,
+                                               effort: effort))
+        guard let opened = events.first(where: { $0.event == .opened }), let id = opened.sessionId else {
             throw AgentLinkError(code: "failed", message: "agentlinkd opened no session.")
         }
-        return id
+        return (id, opened.account)
     }
 
     /// One turn: text, tool_call, usage and cut_off events, then done.
@@ -162,11 +171,11 @@ public final class AgentLinkClient: @unchecked Sendable {
     }
 
     /// open, send and close in one call.
-    public func run(model: String, text: String, system: String? = nil, account: String? = nil,
+    public func run(model: String?, text: String, system: String? = nil, account: String? = nil, provider: String? = nil,
                     mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
                     effort: String? = nil) -> AsyncThrowingStream<Event, Error> {
-        call(Request(id: nextID(), call: .run, account: account, model: model, system: system, mcpServers: mcpServers,
-                     allowedTools: allowedTools, cwd: cwd, effort: effort, text: text))
+        call(Request(id: nextID(), call: .run, account: account, provider: provider, model: model, system: system,
+                     mcpServers: mcpServers, allowedTools: allowedTools, cwd: cwd, effort: effort, text: text))
     }
 
     // MARK: - The connection

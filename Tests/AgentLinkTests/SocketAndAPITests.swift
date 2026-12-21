@@ -25,7 +25,7 @@ import Testing
         // The first still owns the socket file: a fresh connection reaches it.
         let fresh = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
         defer { fresh.close() }
-        #expect(try await fresh.accounts().count == 1)
+        #expect(try await fresh.accounts().count == 2)
     }
 
     @Test func aStaleSocketFileIsReplaced() async throws {
@@ -42,11 +42,11 @@ import Testing
         close(dead)
         #expect(bound == 0)
         #expect(FileManager.default.fileExists(atPath: path))
-        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, keys: MemoryKeys()))
+        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, codex: fakeCodex, keys: MemoryKeys()))
         try server.start()
         defer { server.stop() }
         let client = try AgentLinkClient(socket: URL(fileURLWithPath: path))
-        #expect(try await client.usage().count == 1)
+        #expect(try await client.usage().count == 2)
     }
 
     @Test func aClientFindsNothingRunningAsNotRunning() throws {
@@ -64,7 +64,7 @@ import Testing
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let path = home.appendingPathComponent("agent-link.sock").path
         try "notes".write(toFile: path, atomically: false, encoding: .utf8)
-        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, keys: MemoryKeys()))
+        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, codex: fakeCodex, keys: MemoryKeys()))
         #expect(throws: SocketServer.StartError.self) { try server.start() }
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "notes")
     }
@@ -86,7 +86,7 @@ import Testing
         #expect(chmod(path, 0o000) == 0)
         var before = stat()
         lstat(path, &before)
-        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, keys: MemoryKeys()))
+        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, codex: fakeCodex, keys: MemoryKeys()))
         #expect(throws: SocketServer.StartError.self) { try server.start() }
         var after = stat()
         #expect(lstat(path, &after) == 0)
@@ -204,7 +204,7 @@ import Testing
         try await addAccount(h, port: stub.port, key: "sk-test-123")
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .remove, account: "stub"))
         #expect(h.keys.values.isEmpty)
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
     // A key that could not be deleted keeps its account, so remove can be tried again.
@@ -215,10 +215,10 @@ import Testing
         h.keys.deleteFails = true
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "stub")))
         #expect(r.error?.code == "failed")
-        #expect(try await h.client.accounts().map(\.name) == ["default", "stub"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "stub"])
         h.keys.deleteFails = false
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .remove, account: "stub"))
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
     // Keys and prompts go over https, or plain http only to this Mac.
@@ -228,10 +228,10 @@ import Testing
                                                   provider: "api", baseURL: "http://api.example.com/v1", key: "sk-test-123")))
         #expect(r.error?.code == "bad_request")
         #expect(h.keys.values.isEmpty)
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "secure", provider: "api",
                                                baseURL: "https://api.example.com/v1", key: "sk-test-456"))
-        #expect(try await h.client.accounts().map(\.name) == ["default", "secure"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "secure"])
     }
 
     // An account saved with a remote plain-http address, as an older or hand-edited accounts file could hold, is

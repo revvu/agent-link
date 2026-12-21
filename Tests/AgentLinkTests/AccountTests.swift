@@ -32,7 +32,8 @@ import Testing
 
     @Test func theDefaultAccountIsListedAndReadyWithNothingAdded() async throws {
         let h = try Harness()
-        #expect(try await h.client.accounts() == [AccountInfo(name: "default", provider: "claude", status: "ready")])
+        #expect(try await h.client.accounts() == [AccountInfo(name: "default", provider: "claude", status: "ready"),
+                                                   AccountInfo(name: "codex", provider: "codex", status: "ready")])
     }
 
     @Test func connectingAnExtraClaudeAccountSignsInInItsOwnPrivateFolder() async throws {
@@ -46,7 +47,7 @@ import Testing
         let login = try #require(h.logged("auth").first { ($0["argv"] as? [String]) == ["auth", "login"] })
         #expect(login["config_dir"] as? String == folder)
         #expect(h.logged("code").first?["code"] as? String == "good")
-        #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "work"])
         #expect(try await h.client.accounts().last?.status == "ready")
         // A session on it runs with its folder.
         _ = try await h.client.open(model: "claude-haiku-5-5", account: "work")
@@ -59,7 +60,7 @@ import Testing
         let (_, error) = await connect(h, "work", code: "wrong")
         #expect(error?.code == "failed")
         #expect(!FileManager.default.fileExists(atPath: h.home.appendingPathComponent("accounts/claude/work").path))
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
     @Test func theDefaultAccountIsNeverSignedInOrOut() async throws {
@@ -82,7 +83,7 @@ import Testing
         #expect(logouts.count == 1)
         #expect(logouts.first?["config_dir"] as? String == folder)
         #expect(!FileManager.default.fileExists(atPath: folder))
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
     @Test func anAccountNameMustBeAFolderName() async throws {
@@ -123,13 +124,13 @@ import Testing
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(r.error?.code == "failed")
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
-        #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "work"])
         // Once logout works, the same remove finishes.
         try FileManager.default.removeItem(at: folder.appendingPathComponent("keep-signed-in"))
         let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(again.error == nil)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
-        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
     // A failed logout whose result cannot be read either (auth status fails too) is not taken for signed out: the
@@ -144,7 +145,7 @@ import Testing
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(r.error?.code == "failed")
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
-        #expect(try await h.client.usage().map(\.account) == ["default", "work"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex", "work"])
         // Once logout works, the same remove finishes.
         for marker in ["keep-signed-in", "status-fails"] {
             try FileManager.default.removeItem(at: folder.appendingPathComponent(marker))
@@ -152,7 +153,7 @@ import Testing
         let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(again.error == nil)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
-        #expect(try await h.client.usage().map(\.account) == ["default"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
     }
 
     // A folder whose presence cannot be read (a folder above it is unreadable) is not taken for absent: remove
@@ -166,11 +167,11 @@ import Testing
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(r.error?.code == "failed")
         #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }.isEmpty)
-        #expect(try await h.client.usage().map(\.account) == ["default", "work"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex", "work"])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
         let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         #expect(again.error == nil)
-        #expect(try await h.client.usage().map(\.account) == ["default"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
     }
 
     // An accounts file whose presence cannot be read is not taken for no file, which a later save would overwrite.
@@ -200,7 +201,7 @@ import Testing
         #expect(error?.code == "failed")
         #expect(error?.message.hasSuffix("connect work again, then remove it to sign it out.") == true)
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
-        #expect(try await h.client.usage().map(\.account) == ["default"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
     }
 
     // Signs in in the stand-in's browser, with no code pasted, then closes the connection before the login ends,
@@ -238,7 +239,7 @@ import Testing
         let logouts = h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }
         #expect(logouts.map { $0["config_dir"] as? String } == [folder.path])
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
-        #expect(try await h.client.usage().map(\.account) == ["default"])
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
     }
 
     // The same cut-off login in a folder that was there before, such as one kept signed in by an earlier sign-in
@@ -301,7 +302,7 @@ import Testing
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "work",
                                                provider: "claude", code: "good"))
         while let _ = try await it.next() {}
-        #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "work"])
     }
 }
 

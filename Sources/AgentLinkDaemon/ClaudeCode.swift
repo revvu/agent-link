@@ -33,10 +33,10 @@ public enum ClaudeCode {
     public typealias Run = @Sendable (_ executable: String, _ arguments: [String], _ environment: [String: String]) async
         -> (status: Int32, output: String)?
 
-    /// Where `claude` is and the PATH it needs, asked of the login shell: a LaunchAgent inherits a bare PATH that
-    /// holds neither.
-    public static func find(run: Run = run) async -> (claude: String, path: String)? {
-        guard let shell = await run("/bin/zsh", ["-lic", "print -r -- \"__PATH__$PATH\"; command -v claude"],
+    /// Where `claude` (or another program, such as `codex`) is and the PATH it needs, asked of the login shell: a
+    /// LaunchAgent inherits a bare PATH that holds neither.
+    public static func find(_ program: String = "claude", run: Run = run) async -> (claude: String, path: String)? {
+        guard let shell = await run("/bin/zsh", ["-lic", "print -r -- \"__PATH__$PATH\"; command -v \(program)"],
                                     ProcessInfo.processInfo.environment) else { return nil }
         let lines = shell.output.split(separator: "\n").map(String.init)
         guard let claude = lines.last(where: { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }),

@@ -7,7 +7,8 @@ import Foundation
 // SIGTERM or SIGINT, then stops every agent it started.
 
 let home = AgentLinkHome.url()
-let daemon = Daemon(home: home, claude: ProcessInfo.processInfo.environment["AGENT_LINK_CLAUDE"])
+let env = ProcessInfo.processInfo.environment
+let daemon = Daemon(home: home, claude: env["AGENT_LINK_CLAUDE"], codex: env["AGENT_LINK_CODEX"])
 let server = SocketServer(path: AgentLinkHome.socket().path, daemon: daemon)
 do {
     try server.start()
@@ -23,7 +24,7 @@ for sig in [SIGTERM, SIGINT] {
     let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
     source.setEventHandler {
         server.stop()
-        // Each Claude Code gets its terminate, then a kill after a second's grace.
+        // Each Claude Code and Codex gets its terminate, then a kill after a second's grace.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exit(0) }
     }
     source.resume()

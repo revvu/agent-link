@@ -133,13 +133,13 @@ struct Accounts: AsyncParsableCommand {
 
 struct Connect: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Add an account: claude <name> signs in a new Claude account; api <name> saves a key.",
-        discussion: "The account named default is Claude Code's own sign-in and is always there. For api, the key is read from standard input and kept in the login Keychain.")
-    @Argument(help: "claude or api") var provider: String
+        abstract: "Add an account: claude <name> or codex <name> signs in a new account; api <name> saves a key.",
+        discussion: "The accounts named default and codex are Claude Code's and Codex's own sign-ins and are always there. For api, the key is read from standard input and kept in the login Keychain.")
+    @Argument(help: "claude, codex or api") var provider: String
     @Argument(help: "The account's name: lowercase letters, digits and hyphens.") var name: String
     @Option(name: .customLong("base-url"), help: "api: the OpenAI-style server, for example https://openrouter.ai/api/v1.")
     var baseURL: String?
-    @Flag(name: .customLong("no-open"), help: "claude: print the sign-in address without opening the browser.")
+    @Flag(name: .customLong("no-open"), help: "claude, codex: print the sign-in address without opening the browser.")
     var noOpen = false
 
     func run() async throws {
@@ -188,8 +188,26 @@ struct Connect: AsyncParsableCommand {
                         break
                     }
                 }
+            case "codex":
+                for try await e in c.call(Request(id: c.nextID(), call: .connect, account: name, provider: "codex")) {
+                    switch e.event {
+                    case .openURL:
+                        guard let url = e.url else { continue }
+                        say("Sign in to the ChatGPT account for \(name) at:\n\(url)\n")
+                        if !noOpen, URL(string: url)?.scheme == "https" {
+                            let open = Process()
+                            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                            open.arguments = [url]
+                            try? open.run()
+                        }
+                    case .done:
+                        say("Signed in \(name).\n")
+                    default:
+                        break
+                    }
+                }
             default:
-                fail("provider is claude or api.")
+                fail("provider is claude, codex or api.")
             }
         } catch let e as AgentLinkError { fail(e.message) }
     }
@@ -210,7 +228,7 @@ struct Remove: AsyncParsableCommand {
 
 struct UsageCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "usage",
-        abstract: "Five-hour and seven-day use of each Claude account, as its last turn reported it.")
+        abstract: "Five-hour and seven-day use of each Claude and Codex account, as its agent last reported it.")
     @Flag(help: "Print the usage as one JSON array.") var json = false
 
     func run() async throws {
@@ -236,9 +254,10 @@ struct Ask: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Ask one question and print the reply as it streams.",
         discussion: "With --json every event is one JSON line on standard output, ending with done or error; the exit status is 0 only after done.")
-    @Option(help: "The model's full id.") var model = "claude-opus-5-5"
+    @Option(help: "The model's full id; claude-opus-5-5 for Claude, and Codex's own default for Codex.") var model: String?
     @Option(help: "The system prompt.") var system: String?
-    @Option(help: "The account to ask through; default is Claude Code's own sign-in.") var account: String?
+    @Option(help: "The account to ask through, while it is ready and has room; without it agent-link picks one.") var account: String?
+    @Option(help: "claude or codex: whose accounts agent-link picks from when no account is named.") var provider: String?
     @Flag(help: "Print each event as one JSON line.") var json = false
     @Argument(help: "What to ask.") var prompt: String
 
@@ -250,13 +269,20 @@ struct Ask: AsyncParsableCommand {
             if json { printJSON(Event(id: "", event: .error, code: e.code, message: e.message)) }
             fail(e.message)
         }
-        let request = Request(id: c.nextID(), call: .run, account: account, model: model, system: system, text: prompt)
+        // Claude needs a model and Codex has its own default; an extra account's provider is not known here, so it
+        // takes --model when it is Claude's.
+        let claudeDefault = (provider ?? "claude") == "claude" && (account ?? "default") == "default"
+        let model = self.model ?? (claudeDefault ? "claude-opus-5-5" : nil)
+        let request = Request(id: c.nextID(), call: .run, account: account, provider: provider, model: model, system: system,
+                              text: prompt)
         do {
             for try await e in c.call(request) {
                 if json { printJSON(e); continue }
                 switch e.event {
                 case .text: FileHandle.standardOutput.write(Data((e.text ?? "").utf8))
-                case .cutOff: FileHandle.standardError.write(Data("\nagent-link: the reply was cut off (\(e.reason ?? "")).\n".utf8))
+                case .cutOff:
+                    let moved = e.movedTo.map { " The next turn goes to \($0)." } ?? ""
+                    FileHandle.standardError.write(Data("\nagent-link: the reply was cut off (\(e.reason ?? "")).\(moved)\n".utf8))
                 case .done: print("")
                 default: break
                 }

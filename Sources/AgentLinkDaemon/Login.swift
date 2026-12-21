@@ -87,3 +87,10 @@ final class ClaudeLogin: @unchecked Sendable {
     /// none.
     func wait() async -> Int32? { await task?.value ?? nil }
 }
+
+/// A sign-in in progress, of either agent: cancelled when its connection goes or the daemon stops.
+protocol SignIn: AnyObject, Sendable {
+    func cancel()
+}
+
+extension ClaudeLogin: SignIn {}
