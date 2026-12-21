@@ -58,6 +58,9 @@ import Testing
         let h = try Harness()
         let fd = try AgentLinkClient.connect(h.server.path)
         defer { close(fd) }
+        // A blocking read is out of reach of the suite's time limit, so the socket gives up after 5 s itself.
+        var wait = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
         let line = Data(#"{"id":"x1","call":"fly"}"#.utf8 + [0x0A])
         _ = line.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
         var reader = LineReader(fd: fd)
