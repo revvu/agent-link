@@ -66,8 +66,11 @@ func claudePids(marker: String) -> [String] {
         let (server, client, home) = try start()
         defer { client.close(); server.stop(); try? FileManager.default.removeItem(at: home) }
         let marker = "agent-link-live-" + UUID().uuidString.prefix(8)
-        let id = try await client.open(model: model, system: "You are a test of a tool. Answer briefly. Marker \(marker).")
-        var kept: [String] = []
+        let (id, account) = try await client.openSession(model: model,
+                                                         system: "You are a test of a tool. Answer briefly. Marker \(marker).")
+        // With no account named, a Claude session opens on Claude Code's own sign-in, the only Claude account here.
+        #expect(account == "default")
+        var kept = ["opened on: \(account ?? "none")"]
         let one = await drain(client.send(id, "Reply with only the word: one"))
         let pid = claudePids(marker: marker)
         let two = await drain(client.send(id, "Reply with only the word: two"))
@@ -361,9 +364,12 @@ func codexSignInDate() -> Date? {
         #expect(tool.events.contains { $0.event == .toolCall && $0.name == "mcp__echo__echo" })
         #expect(echoed.contains("agent-link-check"))
         #expect(text(tool.events).contains("agent-link-check"))
-        // No tool of Codex's own: the shell request ends with no tool call at all.
+        // No tool of Codex's own: the shell request ends with no tool call at all, and none of Codex's own tools
+        // (which show as codex:<kind>) started.
         #expect(shell.error == nil)
+        #expect(shell.events.last?.event == .done)
         #expect(!shell.events.contains { $0.event == .toolCall })
+        #expect(!shell.events.contains { $0.name?.hasPrefix("codex:") == true })
         let usage = try await client.usage().first { $0.account == "codex" }
         kept.append("usage: \(oneLine(usage))")
         #expect(usage?.fiveHour != nil || usage?.sevenDay != nil)
@@ -373,17 +379,20 @@ func codexSignInDate() -> Date? {
         try await Task.sleep(for: .seconds(4))
         try await client.stop(id)
         let s = await stopped.value
-        kept += lines(s.events)
+        kept += lines(s.events) + ["app-server pids after the stop: \(appServerPids())"]
         #expect(s.events.first { $0.event == .cutOff }?.reason == "stopped")
         #expect(s.events.last?.event == .done)
+        // Stopped through turn/interrupt: the same warm app-server.
+        #expect(appServerPids() == pid)
 
         let steered = Task { await drain(client.send(id, long)) }
         try await Task.sleep(for: .seconds(4))
         try await client.steer(id, "Stop counting. Reply with only the word: steered")
         let st = await steered.value
-        kept += lines(st.events)
+        kept += lines(st.events) + ["app-server pids after the steer: \(appServerPids())"]
         #expect(st.error == nil)
         #expect(text(st.events).lowercased().contains("steered"))
+        #expect(appServerPids() == pid)
         try await client.close(id)
         try await Task.sleep(for: .seconds(2))
         kept += ["app-server pids after close: \(appServerPids())",
@@ -403,17 +412,17 @@ func codexSignInDate() -> Date? {
         let env = Codex.environment(from: ProcessInfo.processInfo.environment, path: found.path, home: nil)
         let model = self.model
         let session = CodexSession(
-            id: "live", account: "codex", folder: folder, ownsFolder: false, usage: UsageStore(home: home),
+            id: "live", account: "codex", folder: folder, ownsFolder: false, extraHome: false, usage: UsageStore(home: home),
             history: [HistoryEntry(role: .user, text: "Remember this code word: heron."),
                       HistoryEntry(role: .assistant, text: "I will remember it.")],
             launch: { CodexAppServer(codex: found.claude, environment: env, folder: folder) },
             threadParams: { configured in
                 .object(["cwd": .string(folder.path), "approvalPolicy": .string("never"), "sandbox": .string("read-only"),
                          "ephemeral": .bool(true), "model": .string(model),
-                         "config": .object(Codex.configOverrides(mcpServers: nil, allowedTools: nil, effort: nil,
-                                                                 configuredServers: configured))])
+                         "config": .object(try Codex.configOverrides(mcpServers: nil, allowedTools: nil, effort: nil,
+                                                                     configuredServers: configured))])
             },
-            status: { .ready }, refused: {})
+            status: { .ready }, signIn: { nil }, refused: { _ in }, recovered: {})
         defer { session.close() }
         try await session.start()
         let events = Guarded<[Event]>([])

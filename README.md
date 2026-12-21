@@ -37,7 +37,8 @@ Claude Code runs with its own tools off, no settings files, only the MCP servers
 `ANTHROPIC_API_KEY` (the plan pays, never a key it finds), no thinking and no auto memory. Usage (five-hour and
 seven-day percent used) comes only from Claude Code's own `rate_limit_event` lines; agent-link never reads a token.
 Codex runs the same way: its own tools off, only the app's MCP servers, no `OPENAI_API_KEY`, and usage from its own
-rate-limit readings. Codex still reads the `AGENTS.md` in the account's Codex home.
+rate-limit readings. It runs only on a ChatGPT plan through OpenAI: an account signed in with an API key, or set to
+another model provider, is refused. Codex still reads the `AGENTS.md` in the account's Codex home.
 
 When a session opens without an account named, agent-link picks the provider's account with the most room left,
 counting an account with no reading as having room, then the one used longest ago. A named account wins while it

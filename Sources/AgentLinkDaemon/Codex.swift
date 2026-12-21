@@ -13,6 +13,12 @@ public enum CodexStatus: Equatable, Sendable {
     case notFound, tooOld, signedOut
     /// Signed in, but its last turn was refused for a sign-in Codex could not refresh: it needs a fresh sign-in.
     case signInAgain
+    /// Signed in other than to a ChatGPT plan through OpenAI (an API key, or another model provider configured):
+    /// agent-link runs Codex only on the person's plan.
+    case notPlan
+    /// An extra account's folder that agent-link cannot vouch for: a link, outside its accounts folder, or a config
+    /// that keeps the sign-in other than in a file there. It is left as it is.
+    case unsafeHome
     case ready
 
     /// As accounts lists it.
@@ -21,6 +27,8 @@ public enum CodexStatus: Equatable, Sendable {
         case .notFound: return "not_found"
         case .tooOld: return "too_old"
         case .signedOut, .signInAgain: return "signed_out"
+        case .notPlan: return "not_plan"
+        case .unsafeHome: return "unsafe_home"
         case .ready: return "ready"
         }
     }
@@ -34,6 +42,9 @@ public enum CodexStatus: Equatable, Sendable {
         case .signedOut: return "Sign in with agent-link connect codex \(account)"
         case .signInAgain where account == Account.codexName: return "Sign in to Codex again"
         case .signInAgain: return "Sign in again with agent-link connect codex \(account)"
+        case .notPlan where account == Account.codexName: return "Sign in to Codex with ChatGPT; agent-link uses Codex only on a ChatGPT plan"
+        case .notPlan: return "Sign in again with agent-link connect codex \(account); agent-link uses Codex only on a ChatGPT plan"
+        case .unsafeHome: return "\(account)'s folder is not one agent-link made; move it away by hand, then connect \(account) again"
         case .ready: return nil
         }
     }
@@ -43,17 +54,64 @@ public enum Codex {
     /// The version whose app-server protocol this adapter was built and checked against; an older one is too old.
     public static let minimumVersion = [0, 177, 4]
 
-    /// Not found with no `codex`; too old below `minimumVersion`; signed out when `codex login status` fails, which
-    /// reads only the account's own saved sign-in and sends nothing. `home` nil is the account named codex, Codex's
-    /// own ~/.codex.
-    public static func status(codex: String?, home: URL?, path: String? = nil,
-                              inherited: [String: String] = ProcessInfo.processInfo.environment,
-                              run: ClaudeCode.Run = ClaudeCode.run) async -> CodexStatus {
+    /// Not found with no `codex`; too old below `minimumVersion`; for an extra account (`home` set), unsafe when its
+    /// folder is a link or outside `root`, or its config keeps the sign-in other than in a file there; then what
+    /// the app-server's own typed account/read and config/read say (`inspect`). `home` nil is the account named
+    /// codex, Codex's own ~/.codex. `refresh` asks Codex to refresh the sign-in first, which proves it works.
+    static func status(codex: String?, home: URL?, root: URL, path: String? = nil, inherited: [String: String],
+                       run: ClaudeCode.Run, answerBound: Duration, refresh: Bool = false) async -> CodexStatus {
         let env = environment(from: inherited, path: path, home: home)
         guard let codex, let version = await run(codex, ["--version"], env), version.status == 0 else { return .notFound }
         if isBelowMinimum(version.output) { return .tooOld }
-        guard let login = await run(codex, ["login", "status"], env), login.status == 0 else { return .signedOut }
-        return .ready
+        if let home {
+            if homeProblem(home, root: root) != nil { return .unsafeHome }
+            guard (try? Folders.exists(home)) == true else { return .signedOut }
+        }
+        let server = CodexAppServer(codex: codex, environment: env, folder: URL(fileURLWithPath: NSTemporaryDirectory()),
+                                    answerBound: answerBound)
+        defer { server.stop() }
+        guard (try? await server.initialize()) != nil,
+              let found = try? await inspect(server, cwd: nil, refresh: refresh) else { return .signedOut }
+        return found.status(extraHome: home != nil)
+    }
+
+    /// What Codex says of an account, from typed fields only.
+    struct Inspection {
+        /// account/read's account.type: chatgpt, apiKey and so on; nil when signed out.
+        let accountType: String?
+        /// config/read's model_provider; nil is OpenAI.
+        let modelProvider: String?
+        /// config/read's cli_auth_credentials_store.
+        let credentialStore: String?
+        /// config/read's config, for its MCP servers.
+        let config: JSONValue?
+
+        func status(extraHome: Bool) -> CodexStatus {
+            if extraHome, credentialStore != "file" { return .unsafeHome }
+            guard let accountType else { return .signedOut }
+            guard accountType == "chatgpt", modelProvider == nil || modelProvider == "openai" else { return .notPlan }
+            return .ready
+        }
+    }
+
+    /// Reads the account and the effective config as seen from `cwd` (its project layers included).
+    static func inspect(_ server: CodexAppServer, cwd: URL?, refresh: Bool = false) async throws -> Inspection {
+        let read = try await server.request("config/read", .object(cwd.map { ["cwd": .string($0.path)] } ?? [:]))
+        let account = try await server.request("account/read", .object(["refreshToken": .bool(refresh)]))
+        let config = read["config"]
+        return Inspection(accountType: account["account"]?["type"]?.string, modelProvider: config?["model_provider"]?.string,
+                          credentialStore: config?["cli_auth_credentials_store"]?.string, config: config)
+    }
+
+    /// Why an extra account's folder is not agent-link's own, or nil: a link (which could point at another home),
+    /// or a folder whose real place is not directly in `root`. A folder not there yet has no problem.
+    static func homeProblem(_ home: URL, root: URL) -> String? {
+        if let values = try? home.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+            return "it is a link"
+        }
+        let real = home.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path
+        guard real == root.resolvingSymlinksInPath().standardizedFileURL.path else { return "it is not in agent-link's accounts folder" }
+        return nil
     }
 
     /// `codex --version` prints "codex-cli 0.177.4".
@@ -91,8 +149,9 @@ public enum Codex {
         return folder.appendingPathComponent("auth.json")
     }
 
-    /// What an extra account's folder starts with: its sign-in kept in a file in that folder, never in the login
-    /// Keychain, where every account's would share one item.
+    /// What an extra account's folder starts with: its sign-in kept in a file in that folder, so the sign-in lives
+    /// and goes with the folder, signing out can be confirmed by the file being gone, and a new sign-in gives the
+    /// file a new date.
     static let accountConfig = "cli_auth_credentials_store = \"file\"\n"
 
     // MARK: - A session's settings
@@ -121,14 +180,19 @@ public enum Codex {
     /// Claude Code's mcpServers form into Codex's mcp_servers form, with only `allowedTools` enabled when given and
     /// every call approved up front; and every MCP server the account's own config names turned off. Override keys
     /// are dotted paths, so only these leaves change and the rest of the account's config stays as it is.
+    /// An app's server named as one the account's config already names is refused: overrides merge into that
+    /// server's settings, so its other settings (environment, headers) would go with the app's.
     static func configOverrides(mcpServers: [String: JSONValue]?, allowedTools: [String]?, effort: String?,
-                                configuredServers: [String]) -> [String: JSONValue] {
+                                configuredServers: [String]) throws -> [String: JSONValue] {
         var config = toolsOff
         let servers = mcpServers ?? [:]
+        if let clash = configuredServers.filter({ servers[$0] != nil }).sorted().first {
+            throw CodexServerClash(name: clash)
+        }
         for (name, value) in servers {
             config["mcp_servers.\(name)"] = .object(mcpServer(value, name: name, allowedTools: allowedTools))
         }
-        for name in configuredServers where servers[name] == nil {
+        for name in configuredServers {
             config["mcp_servers.\(name).enabled"] = .bool(false)
         }
         if let effort { config["model_reasoning_effort"] = .string(effort) }
@@ -185,7 +249,12 @@ public enum Codex {
         case other
     }
 
-    /// Words come only from item/agentMessage/delta; tool calls from an mcpToolCall item as it starts; limits from
+    /// Codex's own tool items (codex-cli 0.177.4's ThreadItem kinds that act). Its tools are off, so none should start;
+    /// one that does shows as a tool_call named codex:<kind>, with nothing of what it did.
+    static let nativeTools: Set<String> = ["commandExecution", "fileChange", "webSearch", "imageView", "imageGeneration",
+                                           "dynamicToolCall", "collabAgentToolCall"]
+
+    /// Words come only from item/agentMessage/delta; tool calls from an item as it starts; limits from
     /// account/rateLimits/updated; a turn's end from turn/completed. Lines of another thread are `other`.
     static func read(_ message: JSONValue, thread: String?) -> Line {
         guard let method = message["method"]?.string, let params = message["params"] else { return .other }
@@ -195,8 +264,9 @@ public enum Codex {
             guard let turn = params["turnId"]?.string, let delta = params["delta"]?.string else { return .other }
             return .text(turn: turn, delta)
         case "item/started":
-            guard let turn = params["turnId"]?.string, let item = params["item"], item["type"]?.string == "mcpToolCall",
-                  let server = item["server"]?.string, let tool = item["tool"]?.string else { return .other }
+            guard let turn = params["turnId"]?.string, let item = params["item"], let type = item["type"]?.string else { return .other }
+            if nativeTools.contains(type) { return .toolCall(turn: turn, name: "codex:" + type, input: .null) }
+            guard type == "mcpToolCall", let server = item["server"]?.string, let tool = item["tool"]?.string else { return .other }
             return .toolCall(turn: turn, name: "mcp__\(server)__\(tool)", input: item["arguments"] ?? .null)
         case "account/rateLimits/updated":
             guard let snapshot = params["rateLimits"] else { return .other }
@@ -226,7 +296,9 @@ public enum Codex {
     }
 
     /// A RateLimitSnapshot's windows by their length (300 minutes is the five-hour window, 10080 the seven-day one),
-    /// and its status: rejected when Codex says its limit is reached or ordinary usage is not allowed, else allowed.
+    /// and its status: rejected when Codex says its limit is reached or ordinary usage is not allowed, allowed only
+    /// when it says ordinary usage is allowed, and nil (the last status stands) when a reading says neither, as
+    /// the updates during a turn do.
     static func usage(_ snapshot: JSONValue, ordinaryUsageAllowed: Bool?) -> (status: String?, fiveHour: Window?, sevenDay: Window?) {
         var five: Window?, seven: Window?
         for key in ["primary", "secondary"] {
@@ -240,7 +312,7 @@ public enum Codex {
         }
         let reached = snapshot["rateLimitReachedType"].map { $0 != .null } ?? false
         let status: String? = (reached || ordinaryUsageAllowed == false) ? "rejected"
-            : (five == nil && seven == nil && ordinaryUsageAllowed == nil ? nil : "allowed")
+            : (ordinaryUsageAllowed == true ? "allowed" : nil)
         return (status, five, seven)
     }
 }
@@ -280,6 +352,20 @@ struct CodexEnded: Error, CustomStringConvertible {
     var description: String { "Codex ended." }
 }
 
+/// The app-server did not answer within the bound.
+struct CodexTimedOut: Error, CustomStringConvertible {
+    let method: String
+    var description: String { "Codex did not answer \(method) in time." }
+}
+
+/// An app's MCP server has the name of one the account's own Codex config names.
+struct CodexServerClash: Error, CustomStringConvertible {
+    let name: String
+    var description: String {
+        "The account's Codex config already has an MCP server named \(name); give the app's server another name."
+    }
+}
+
 /// One running `codex app-server`: requests out and their answers back by id, its notifications as a stream, and a
 /// refusal for every request it makes of agent-link (approvals, questions), since nothing here asks a person.
 final class CodexAppServer: @unchecked Sendable {
@@ -290,12 +376,19 @@ final class CodexAppServer: @unchecked Sendable {
     private struct State {
         var next = 0
         var waiting: [Int: CheckedContinuation<JSONValue, Error>] = [:]
+        /// Requests sent or about to be, not yet answered or given up.
+        var open: Set<Int> = []
+        /// Requests given up (cancelled or timed out) before they were waited on, with why.
+        var abandoned: [Int: Error] = [:]
         var ended = false
     }
 
     private let state = Guarded(State())
+    /// How long a request waits for its answer: a silent app-server never holds a caller, or an account's gate.
+    let answerBound: Duration
 
-    init(codex: String, environment: [String: String], folder: URL) {
+    init(codex: String, environment: [String: String], folder: URL, answerBound: Duration = .seconds(60)) {
+        self.answerBound = answerBound
         let (notifications, out) = AsyncStream.makeStream(of: JSONValue.self)
         let (toWrite, input) = AsyncStream.makeStream(of: String.self)
         self.notifications = notifications
@@ -329,7 +422,10 @@ final class CodexAppServer: @unchecked Sendable {
                     for try await line in stdout {
                         guard let message = JSONValue.parse(line) else { continue }
                         if message["method"] == nil, let id = message["id"]?.number {
-                            let w = state.with { $0.waiting.removeValue(forKey: Int(id)) }
+                            let w = state.with { s in
+                                s.open.remove(Int(id))
+                                return s.waiting.removeValue(forKey: Int(id))
+                            }
                             if let error = message["error"] {
                                 w?.resume(throwing: CodexRPCError(code: Int(error["code"]?.number ?? 0),
                                                                   message: error["message"]?.string ?? "Codex refused the request."))
@@ -372,18 +468,46 @@ final class CodexAppServer: @unchecked Sendable {
     var hasEnded: Bool { state.with { $0.ended } }
 
     /// Sends one request and waits for its answer; throws CodexRPCError when refused, CodexEnded when the process
-    /// ended first.
+    /// ended first, CodexTimedOut past `answerBound`, and CancellationError when the caller was cancelled.
     func request(_ method: String, _ params: JSONValue) async throws -> JSONValue {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSONValue, Error>) in
-            let id = state.with { s -> Int? in
-                guard !s.ended else { return nil }
-                s.next += 1
-                s.waiting[s.next] = c
-                return s.next
-            }
-            guard let id else { return c.resume(throwing: CodexEnded()) }
-            input.yield(JSONValue.object(["id": .number(Double(id)), "method": .string(method), "params": params]).jsonText)
+        let id = state.with { s -> Int in
+            s.next += 1
+            s.open.insert(s.next)
+            return s.next
         }
+        let bound = answerBound
+        // An app-server that leaves a request unanswered is stopped, so whatever it holds (a turn, MCP servers) ends.
+        let timer = Task { [weak self] in
+            try await Task.sleep(for: bound)
+            self?.abandon(id, CodexTimedOut(method: method))
+            self?.stop()
+        }
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSONValue, Error>) in
+                let refusal = state.with { s -> Error? in
+                    if let why = s.abandoned.removeValue(forKey: id) { return why }
+                    if s.ended { return CodexEnded() }
+                    s.waiting[id] = c
+                    return nil
+                }
+                if let refusal { return c.resume(throwing: refusal) }
+                input.yield(JSONValue.object(["id": .number(Double(id)), "method": .string(method), "params": params]).jsonText)
+            }
+        } onCancel: {
+            abandon(id, CancellationError())
+        }
+    }
+
+    /// Gives up on a request: its waiter, if any, gets `why` once; a waiter not there yet gets it on arrival.
+    private func abandon(_ id: Int, _ why: Error) {
+        let waiter = state.with { s -> CheckedContinuation<JSONValue, Error>? in
+            guard s.open.remove(id) != nil else { return nil }
+            if let w = s.waiting.removeValue(forKey: id) { return w }
+            s.abandoned[id] = why
+            return nil
+        }
+        waiter?.resume(throwing: why)
     }
 
     func notify(_ method: String) {

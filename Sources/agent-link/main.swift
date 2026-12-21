@@ -269,10 +269,16 @@ struct Ask: AsyncParsableCommand {
             if json { printJSON(Event(id: "", event: .error, code: e.code, message: e.message)) }
             fail(e.message)
         }
-        // Claude needs a model and Codex has its own default; an extra account's provider is not known here, so it
-        // takes --model when it is Claude's.
-        let claudeDefault = (provider ?? "claude") == "claude" && (account ?? "default") == "default"
-        let model = self.model ?? (claudeDefault ? "claude-opus-5-5" : nil)
+        // Claude and API accounts need a model and Codex has its own default; a named account's provider is the
+        // daemon's to say.
+        var model = self.model
+        if model == nil {
+            var codex = provider == "codex"
+            if let account, let listed = try? await c.accounts().first(where: { $0.name == account }) {
+                codex = listed.provider == "codex"
+            }
+            if !codex { model = "claude-opus-5-5" }
+        }
         let request = Request(id: c.nextID(), call: .run, account: account, provider: provider, model: model, system: system,
                               text: prompt)
         do {
@@ -281,8 +287,7 @@ struct Ask: AsyncParsableCommand {
                 switch e.event {
                 case .text: FileHandle.standardOutput.write(Data((e.text ?? "").utf8))
                 case .cutOff:
-                    let moved = e.movedTo.map { " The next turn goes to \($0)." } ?? ""
-                    FileHandle.standardError.write(Data("\nagent-link: the reply was cut off (\(e.reason ?? "")).\(moved)\n".utf8))
+                    FileHandle.standardError.write(Data("\nagent-link: the reply was cut off (\(e.reason ?? "")).\n".utf8))
                 case .done: print("")
                 default: break
                 }

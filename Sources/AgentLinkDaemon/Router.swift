@@ -17,18 +17,17 @@ public enum Router {
     }
 
     /// Percent left in the fuller of the two windows, 0 to 100. A window not reported, or whose reset time has
-    /// passed, counts as empty. A reading the provider marked rejected has no room until a window it reported
-    /// resets; with no reset time known it stays at no room.
+    /// passed, counts as empty. A reading the provider marked rejected has no room while the window that ran out
+    /// (one at 100%) has not reset; once it has, the room is what the other windows leave. A refusal no full
+    /// window explains has no room until every window reported resets, and with none reported it stays at no room.
     public static func room(_ usage: Usage?, now: Date = Date()) -> Double {
         guard let usage else { return 100 }
-        let windows = [usage.fiveHour, usage.sevenDay].compactMap { $0 }.filter { w in
-            w.resetsAt.map { $0 > now.timeIntervalSince1970 } ?? true
-        }
+        let reported = [usage.fiveHour, usage.sevenDay].compactMap { $0 }
+        func unexpired(_ w: Window) -> Bool { w.resetsAt.map { $0 > now.timeIntervalSince1970 } ?? true }
+        let windows = reported.filter(unexpired)
         if usage.status == "rejected" {
-            let reported = [usage.fiveHour, usage.sevenDay].compactMap { $0 }
-            // Every reported window has reset since: the refusal is over.
-            if !reported.isEmpty, windows.isEmpty { return 100 }
-            return 0
+            let full = reported.filter { $0.usedPercent >= 100 }
+            if full.isEmpty ? (reported.isEmpty || !windows.isEmpty) : full.contains(where: unexpired) { return 0 }
         }
         let used = windows.map(\.usedPercent).max() ?? 0
         return max(0, min(100, 100 - used))

@@ -3,27 +3,39 @@
 Every launch, request and answer is logged as one JSON line to $FAKE_CODEX_LOG.
 
 The account's home is CODEX_HOME, or $FAKE_CODEX_DEFAULT_HOME when it is unset (the account named codex). A home is
-signed in when it holds auth.json.
+signed in when it holds auth.json, or keyring-signed-in (a sign-in kept in the Keychain, with no file). Files in the
+home change what Codex says: api-key signs it in with an API key, custom-provider configures another model provider,
+refresh-fails makes a sign-in refresh fail, stall-initialize and stall-turn-start leave those requests unanswered,
+slow-initialize answers initialize after a second.
 
   --version          prints codex-cli 0.177.4
   login status       exits 0 when signed in, else prints Not logged in and exits 1
   logout             removes auth.json and exits 0; with keep-signed-in in the home it fails and leaves it
   app-server         the JSON-RPC methods agent-link uses, answered as codex-cli 0.177.4 shapes them:
-                     initialize, config/read (mcp_servers from the home's mcp-servers.json), account/rateLimits/read
-                     (the home's rate-limits.json, else the recorded reading), thread/start, thread/inject_items,
+                     initialize, config/read (mcp_servers from the home's mcp-servers.json and the cwd's
+                     project-mcp-servers.json; cli_auth_credentials_store from the home's config.toml), account/read,
+                     account/rateLimits/read (the home's rate-limits.json, else the recorded reading), thread/start
+                     (logs the MCP servers the thread gets once its config overrides apply), thread/inject_items,
                      turn/start, turn/steer, turn/interrupt, account/login/start (account/login/completed follows
                      when browser-done, or browser-fails, appears in the home).
                      Words in a turn steer it: REPLAY:FILE writes FILE's recorded notifications with this thread's
                      and turn's ids; SLOW sends one delta, then waits for an interrupt or a steer (IGNORE ignores the
                      interrupt); LIMIT ends failed with usageLimitExceeded; UNAUTH with unauthorized; OVERLOAD with
                      serverOverloaded, in UNAUTH's words, so only the typed field tells them apart; ASK asks to
-                     run a command and logs the answer it got; DIE exits."""
+                     run a command and logs the answer it got; RUN starts a commandExecution item; SIGNIN saves the
+                     sign-in file anew (a new sign-in) before the turn ends; DIE exits."""
 import json, os, signal, sys, threading, time, uuid
 
 log_path = os.environ.get("FAKE_CODEX_LOG")
 codex_home = os.environ.get("CODEX_HOME")
 home = codex_home or os.environ.get("FAKE_CODEX_DEFAULT_HOME") or "/nonexistent"
 auth = os.path.join(home, "auth.json")
+
+def marked(name):
+    return os.path.exists(os.path.join(home, name))
+
+def signed_in():
+    return os.path.exists(auth) or marked("keyring-signed-in")
 
 def log(event, **more):
     if not log_path:
@@ -37,7 +49,7 @@ if args[:1] == ["--version"]:
     sys.exit(0)
 if args[:2] == ["login", "status"]:
     log("login-status")
-    if os.path.exists(auth):
+    if signed_in():
         print("Logged in using ChatGPT")
         sys.exit(0)
     print("Not logged in")
@@ -123,6 +135,10 @@ def run_turn(turn_id, text):
             time.sleep(0.02)
         complete(turn_id, "completed")
         return
+    if "RUN" in newest:
+        notify("item/started", {"threadId": thread_id, "turnId": turn_id,
+                                "item": {"type": "commandExecution", "id": "cmd", "command": "ls", "cwd": "/",
+                                         "status": "inProgress"}})
     if "DIE" in newest:
         log("died")
         os._exit(1)
@@ -132,6 +148,9 @@ def run_turn(turn_id, text):
         log("approval-answer", answer=answer)
     delta(turn_id, newest + ".")
     notify("account/rateLimits/updated", {"rateLimits": rate_limits()["rateLimits"]})
+    if "SIGNIN" in newest:
+        later = time.time() + 120
+        os.utime(auth, (later, later))
     if "LIMIT" in newest:
         complete(turn_id, "failed", "usageLimitExceeded", "You've hit your usage limit.")
     elif "UNAUTH" in newest:
@@ -140,6 +159,36 @@ def run_turn(turn_id, text):
         complete(turn_id, "failed", "serverOverloaded", "Your access token could not be refreshed.")
     else:
         complete(turn_id, "completed")
+
+def config(cwd):
+    """The effective config as config/read gives it, project layers of `cwd` included."""
+    servers = {}
+    for path in [os.path.join(home, "mcp-servers.json")] + ([os.path.join(cwd, "project-mcp-servers.json")] if cwd else []):
+        if os.path.exists(path):
+            servers.update(json.load(open(path)))
+    store = None
+    toml = os.path.join(home, "config.toml")
+    if os.path.exists(toml):
+        for line in open(toml):
+            key, _, value = line.partition("=")
+            if key.strip() == "cli_auth_credentials_store":
+                store = value.strip().strip('"')
+    return {"mcp_servers": servers, "model_provider": "other" if marked("custom-provider") else None,
+            "cli_auth_credentials_store": store}
+
+def effective_servers(servers, overrides):
+    """Applies dotted config overrides to the MCP servers, merging into a server's settings as Codex does."""
+    result = json.loads(json.dumps(servers))
+    for key, value in overrides.items():
+        parts = key.split(".")
+        if parts[0] != "mcp_servers" or len(parts) < 2:
+            continue
+        server = result.setdefault(parts[1], {})
+        if len(parts) == 2:
+            server.update(value)
+        else:
+            server[parts[2]] = value
+    return result
 
 login = {"id": None}
 def watch_login(login_id):
@@ -173,22 +222,37 @@ for line in sys.stdin:
     if method == "initialized":
         continue
     if method == "initialize":
+        if marked("stall-initialize"):
+            continue
+        if marked("slow-initialize"):
+            time.sleep(1)
         reply({"userAgent": "fake", "codexHome": home, "platformFamily": "unix", "platformOs": "macos"})
     elif method == "config/read":
-        path = os.path.join(home, "mcp-servers.json")
-        servers = json.load(open(path)) if os.path.exists(path) else {}
-        reply({"config": {"mcp_servers": servers}, "origins": {}, "layers": None})
+        reply({"config": config((params or {}).get("cwd")), "origins": {}, "layers": None})
+    elif method == "account/read":
+        if (params or {}).get("refreshToken") and marked("refresh-fails"):
+            reply({"account": None, "requiresOpenaiAuth": True})
+        elif not signed_in():
+            reply({"account": None, "requiresOpenaiAuth": True})
+        elif marked("api-key"):
+            reply({"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+        else:
+            reply({"account": {"type": "chatgpt", "email": "person@example.com", "planType": "pro"},
+                   "requiresOpenaiAuth": True})
     elif method == "account/rateLimits/read":
-        if os.path.exists(auth):
+        if signed_in():
             reply(rate_limits())
         else:
             refuse(-32600, "codex account authentication required to read rate limits")
     elif method == "thread/start":
+        log("thread-servers", servers=effective_servers(config(params.get("cwd"))["mcp_servers"], params.get("config") or {}))
         thread_id = str(uuid.uuid4())
         reply({"thread": {"id": thread_id}})
     elif method == "thread/inject_items":
         reply({})
     elif method == "turn/start":
+        if marked("stall-turn-start"):
+            continue
         turn = {"id": str(uuid.uuid4()), "interrupted": threading.Event(), "steers": [], "steered": threading.Event()}
         text = params["input"][0]["text"]
         reply({"turn": {"id": turn["id"], "items": [], "status": "inProgress", "error": None}})

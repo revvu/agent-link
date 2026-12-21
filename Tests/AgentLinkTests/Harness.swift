@@ -48,7 +48,7 @@ final class Harness {
     let server: SocketServer
     let client: AgentLinkClient
 
-    init(interruptGrace: Duration = .seconds(3), keys: MemoryKeys = MemoryKeys()) throws {
+    init(interruptGrace: Duration = .seconds(3), codexAnswerBound: Duration = .seconds(5), keys: MemoryKeys = MemoryKeys()) throws {
         self.keys = keys
         // Short: a socket path holds at most 103 bytes.
         home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
@@ -72,7 +72,7 @@ final class Harness {
         // Where the daemon looks for the account named codex's sign-in file, as Codex does under HOME.
         env["HOME"] = home.path
         daemon = Daemon(home: home, claude: fakeClaude, codex: fakeCodex, keys: keys, interruptGrace: interruptGrace,
-                        environment: env)
+                        codexAnswerBound: codexAnswerBound, environment: env)
         server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)
         try server.start()
         client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))

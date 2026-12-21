@@ -2,8 +2,8 @@ import AgentLink
 import Foundation
 import Security
 
-/// One account the daemon knows. Two are always there: default, Claude Code's own sign-in, and codex, Codex's own
-/// sign-in in ~/.codex.
+/// One account the daemon knows. Two are built in: default, Claude Code's own sign-in, and codex, Codex's own
+/// sign-in in ~/.codex, unless an account saved before Codex accounts existed already has that name.
 public struct Account: Codable, Equatable, Sendable {
     public var name: String
     /// "claude", "codex" or "api".
@@ -64,9 +64,12 @@ public final class AccountStore: @unchecked Sendable {
         account.isDefault ? nil : claudeFolder(account.name)
     }
 
+    /// The folder holding every extra Codex account's folder.
+    public var codexRoot: URL { home.appendingPathComponent("accounts/codex") }
+
     /// An extra Codex account's folder, its CODEX_HOME.
     public func codexFolder(_ name: String) -> URL {
-        home.appendingPathComponent("accounts/codex").appendingPathComponent(name)
+        codexRoot.appendingPathComponent(name)
     }
 
     /// The CODEX_HOME a Codex account runs with: nil for codex, so Codex uses its own ~/.codex.
@@ -80,12 +83,15 @@ public final class AccountStore: @unchecked Sendable {
     }
 
     /// Every account: Claude's default first, then Codex's codex, then the file's, in the order they were added.
-    /// Throws when the file is there but cannot be read, so a damaged file is never taken for an empty one and
-    /// overwritten.
+    /// An account named codex saved by a version before Codex accounts keeps its name, and Codex's own sign-in is
+    /// not listed until it is removed, so the name always means one account. Throws when the file is there but
+    /// cannot be read, so a damaged file is never taken for an empty one and overwritten.
     public func list() throws -> [Account] {
         try lock.withLock {
-            [Account(name: Account.defaultName, provider: Provider.claude),
-             Account(name: Account.codexName, provider: Provider.codex)] + (try saved())
+            let saved = try saved()
+            let codex = saved.contains { $0.name == Account.codexName }
+                ? [] : [Account(name: Account.codexName, provider: Provider.codex)]
+            return [Account(name: Account.defaultName, provider: Provider.claude)] + codex + saved
         }
     }
 

@@ -108,8 +108,8 @@ public struct Request: Codable, Equatable, Sendable {
 public struct AccountInfo: Codable, Equatable, Sendable {
     public var name: String
     public var provider: String
-    /// ready, signed_out, not_found or too_old for Claude and Codex; ready, no_key, not_https or keychain_error for
-    /// API.
+    /// ready, signed_out, not_found or too_old for Claude and Codex, and for Codex also not_plan and unsafe_home;
+    /// ready, no_key, not_https or keychain_error for API.
     public var status: String
     /// What to do when not ready, as one line ("Sign in to Claude Code"); nil when ready.
     public var setup: String?

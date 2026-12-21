@@ -64,17 +64,20 @@ A session on Claude or Codex runs on one account of that provider at a time, whi
 names in `opened`'s `account`:
 
 - A pinned `account` wins while it is healthy: ready, and with room by its last reading.
-- Otherwise the provider's accounts are tried in order, and the first healthy one wins. The order is the most room
+- Otherwise the provider's accounts are tried in order, and the first healthy one wins. Each is checked again as
+  the session starts on it: one being signed in, or whose fresh reading leaves no room, gives way to the next. The order is the most room
   first, then the one whose last turn started longest ago (never used first), then by name. Room is 100 less the
   fuller window's percent used; an account with no reading counts as having all its room. A window whose reset
-  time has passed counts as empty. A reading the provider marked `rejected` has no room until a window it reported
-  resets.
+  time has passed counts as empty. A reading the provider marked `rejected` has no room until the window that ran
+  out (one at 100%) resets; after that its room is what its other windows leave. A refusal no full window
+  explains has no room until every window it reported resets.
 - With no healthy account, the session opens on the first ready one, else on the first in order, and its turns say
   what is wrong.
 
 When a turn ends on the provider's typed limit (Claude Code's `rejected` rate limit, Codex's `usageLimitExceeded`),
-the session moves to another healthy account of the same provider at the turn's end, with the conversation so far,
-and keeps its `sessionId`. The turn's `cut_off` with reason `limit` names that account in `movedTo`; without
+the account's reading is marked `rejected`, and the session moves to another healthy account of the same provider
+at the turn's end, with the conversation so far, and keeps its `sessionId`. The turn's `done` comes after the move,
+and a `send` before it is refused with `busy`. The turn's `cut_off` with reason `limit` names that account in `movedTo`; without
 `movedTo` no other account could take it, and the session stays where it was. The turn that hit the limit is not
 run again: send it again to have it answered on the new account. The conversation reaches Claude Code as words
 before the next message, and Codex as earlier messages of its new thread (`thread/inject_items`).
@@ -82,7 +85,10 @@ before the next message, and Codex as earlier messages of its new thread (`threa
 ### Codex sessions
 
 Each Codex session is one `codex app-server` (codex-cli 0.177.4 or later) over standard input and output, kept warm
-between turns, with one ephemeral thread: nothing of it is saved to disk. It runs with no approvals asked
+between turns, with one ephemeral thread: nothing of it is saved to disk. A request Codex leaves unanswered for a
+minute ends that app-server. Before its thread starts and before each turn, the daemon checks with Codex's typed
+`account/read` and `config/read` that the account is signed in to a ChatGPT plan through OpenAI: a sign-in with an
+API key, or a config naming another model provider, is `not_plan`, and nothing is sent. It runs with no approvals asked
 (`approvalPolicy` `never`), a read-only sandbox and none of `OPENAI_API_KEY`, `CODEX_API_KEY` or the other variables
 that would make Codex use a key or sign-in other than the account's own. Every request Codex makes of the daemon,
 such as an approval to run a command, gets no.
@@ -91,19 +97,24 @@ Codex's own tools (its shell, web search, image tools, plugins, apps and the res
 overrides on the thread. The app's `mcpServers` go in the same way, each as Codex's `mcp_servers` entry: `command`,
 `args`, `env`, `cwd`, or `url` with `headers` as `http_headers`. Their tools are approved up front, and when
 `allowedTools` names tools in Claude Code's `mcp__<server>__<tool>` form, only those of each server are enabled.
-Overrides merge into the account's own config, so every MCP server that config names is turned off by name.
-`effort` is the model's reasoning effort.
+Overrides merge into the account's own config, so every MCP server that config names, as read for the session's
+folder (its project's config included), is turned off by name. An app's server with the name of one of those is
+refused with `bad_request`, since it would take on that server's other settings. `effort` is the model's reasoning
+effort. Should one of Codex's own tools start anyway, it shows as a `tool_call` named `codex:<kind>` (such as
+`codex:commandExecution`), with no `input`.
 
-Two things of the account's own config still reach a session: its `model` when the app names none, and the
-instructions file `AGENTS.md` in the account's Codex home (`~/.codex` for `codex`), which Codex always reads. A
-working folder's `AGENTS.md` is not read.
+Settings of the account's own config that these overrides do not name still apply, such as its `model` when the
+app names none. Codex also always reads the instructions file `AGENTS.md` in the account's Codex home (`~/.codex`
+for `codex`); a working folder's `AGENTS.md` is not read.
 
 Usage comes from Codex's `account/rateLimits/read` at `open` and its `account/rateLimits/updated` during turns.
 A window of 300 minutes is `fiveHour` and one of 10080 minutes `sevenDay`; a plan that reports only one of them
 shows only that one.
 
 A turn Codex refuses with its typed `unauthorized`, a sign-in it could not refresh, ends with `not_ready` and
-marks the account `signed_out` until it is signed in again. No other failure marks it, whatever its words.
+marks the account `signed_out` until it is signed in again: its sign-in file has a new date, or, for a sign-in kept
+with no file, Codex refreshes it when asked. A turn that completes ends the mark too. A refusal that comes after a
+new sign-in was saved marks nothing. No other failure marks it, whatever its words.
 
 ### Signing in an extra Codex account
 
@@ -117,6 +128,12 @@ marks the account `signed_out` until it is signed in again. No other failure mar
 A sign-in that does not finish follows the same rules for its folder as a Claude one, below; the folder is signed
 out with `codex logout` in it, and counts as signed out once its sign-in file is gone. `remove` of an extra Codex
 account does the same, then deletes its folder.
+
+An extra account's folder that is a link, or whose config keeps the sign-in other than in a file there, is
+`unsafe_home`: no session opens on it, and `connect` and `remove` refuse it and leave it as it is.
+
+An account named `codex` saved by a version before Codex accounts keeps its name and can be removed; Codex's own
+sign-in is listed as `codex` once it is.
 
 ### Signing in an extra Claude account
 
@@ -182,14 +199,17 @@ A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds.
 agent itself reports: Claude Code's `rate_limit_event` lines, so a Claude account shows no windows until a turn has
 run on it, and Codex's rate-limit readings, from a session's `open` on. agent-link never reads a token.
 
-Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `no_key`, `not_https` (an API account whose
-saved address is plain `http` to another machine) or `keychain_error` (the login Keychain could not be read, for
-example while it is locked); `setup` says what to do when not ready.
+Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `not_plan` (a Codex account signed in other
+than to a ChatGPT plan through OpenAI), `unsafe_home` (an extra Codex account's folder agent-link cannot vouch
+for), `no_key`, `not_https` (an API account whose saved address is plain `http` to another machine) or
+`keychain_error` (the login Keychain could not be read, for example while it is locked); `setup` says what to do
+when not ready.
 
 ### Error codes
 
 `bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code or Codex is missing, too old or signed
-out, or Codex refused the account's sign-in; the message is the setup line), `no_key`, `busy` (a turn is already running in the session, or the account is busy as described under the calls),
+out, Codex refused the account's sign-in, is not on a ChatGPT plan, or the account's folder is unsafe; the message
+is the setup line), `no_key`, `busy` (a turn is already running in the session, or the account is busy as described under the calls),
 `no_turn` (steer with no turn running),
 `refused`, `failed`. A client that cannot reach the socket reports `not_running`.
 
@@ -197,7 +217,7 @@ out, or Codex refused the account's sign-in; the message is the setup line), `no
 
 ```
 → {"call":"run","id":"1","model":"claude-haiku-5-5","text":"Say hi"}
-← {"event":"opened","id":"1","sessionId":"6f1c…"}
+← {"event":"opened","id":"1","sessionId":"6f1c…","account":"default"}
 ← {"event":"text","id":"1","sessionId":"6f1c…","text":"Hi"}
 ← {"event":"usage","id":"1","sessionId":"6f1c…","usage":[{"account":"default","fiveHour":{"resetsAt":1796261400,"usedPercent":12},"provider":"claude","readAt":1796250000,"sevenDay":{"resetsAt":1796317200,"usedPercent":40},"status":"allowed"}]}
 ← {"event":"text","id":"1","sessionId":"6f1c…","text":" there."}
