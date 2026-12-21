@@ -14,7 +14,10 @@ protocol AgentSession: AnyObject, Sendable {
     func steer(_ text: String) -> Bool
     /// Stops the running turn; false when no turn runs.
     func stop() -> Bool
-    /// Ends the session and what it runs.
+    /// Marks the session closed at once, without waiting on anything: no turn starts after it, a running turn
+    /// ends, and no usage reading is recorded. Called holding the daemon's lock.
+    func beginClose()
+    /// Ends the session and what it runs; begins closing first if that has not happened.
     func close()
 }
 
@@ -73,14 +76,16 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
         // The prompt is queued under the lock, so a stop that finds this turn finds its prompt already ahead of
         // the interrupt it sends.
+        // A caller already cancelled gets no turn: its stop may have come before there was a turn to stop.
         let started = state.with { s -> ClaudeProcess? in
-            guard !s.closed, s.turn == nil else { return nil }
+            guard !s.closed, s.turn == nil, !Task.isCancelled else { return nil }
             if s.process.hasEnded { s.process = launch() }
             s.turn = Turn()
             s.process.write(ClaudeCode.userLine(text))
             return s.process
         }
         guard var process = started else {
+            if Task.isCancelled { return emit(.error(requestID, .failed, "The call was cancelled.")) }
             let closed = state.with { $0.closed }
             emit(.error(requestID, closed ? .unknownSession : .busy,
                         closed ? "The session is closed." : "A turn is already running in this session."))
@@ -220,6 +225,13 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         return true
     }
 
+    func beginClose() {
+        state.with { s in
+            s.closed = true
+            s.turn?.steer = nil
+        }
+    }
+
     func close() {
         let process = state.with { s -> ClaudeProcess in
             s.closed = true
@@ -258,8 +270,9 @@ final class APISession: AgentSession, @unchecked Sendable {
     private enum Next { case again, end(stopped: Bool) }
 
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+        // A caller already cancelled gets no turn: its stop may have come before there was a turn to stop.
         let ok = state.with { s -> Bool in
-            guard !s.closed, !s.running else { return false }
+            guard !s.closed, !s.running, !Task.isCancelled else { return false }
             s.running = true
             s.stopping = false
             s.steer = nil
@@ -267,6 +280,7 @@ final class APISession: AgentSession, @unchecked Sendable {
             return true
         }
         guard ok else {
+            if Task.isCancelled { return emit(.error(requestID, .failed, "The call was cancelled.")) }
             emit(.error(requestID, .busy, "A turn is already running in this session, or it is closed."))
             return
         }
@@ -277,6 +291,11 @@ final class APISession: AgentSession, @unchecked Sendable {
             // happened and no request starts.
             let task = state.with { s -> Task<(reply: String, failure: Error?), Never>? in
                 guard !s.stopping, !s.closed else { return nil }
+                // A steer that came while no request was out had nothing to cancel; its words join this request.
+                if let words = s.steer {
+                    s.steer = nil
+                    s.messages.append(["role": "user", "content": words])
+                }
                 let messages = s.messages
                 let t = Task { () -> (reply: String, failure: Error?) in
                     var reply = ""
@@ -345,6 +364,13 @@ final class APISession: AgentSession, @unchecked Sendable {
         guard let task else { return false }
         task?.cancel()
         return true
+    }
+
+    func beginClose() {
+        state.with { s in
+            s.closed = true
+            s.steer = nil
+        }
     }
 
     func close() {

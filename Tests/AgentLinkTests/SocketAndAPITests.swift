@@ -69,6 +69,30 @@ import Testing
         #expect(try String(contentsOfFile: path, encoding: .utf8) == "notes")
     }
 
+    // A socket file the probe cannot connect to for any reason but refusal (here, no permission) might still have
+    // a daemon behind it, so it is left alone and the server does not start.
+    @Test func aSocketThatCannotBeProbedIsLeftAlone() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let path = home.appendingPathComponent("agent-link.sock").path
+        var addr = try UnixAddress(path)
+        let dead = socket(AF_UNIX, SOCK_STREAM, 0)
+        let bound = withUnsafePointer(to: &addr.raw) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(dead, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        close(dead)
+        #expect(bound == 0)
+        #expect(chmod(path, 0o000) == 0)
+        var before = stat()
+        lstat(path, &before)
+        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, keys: MemoryKeys()))
+        #expect(throws: SocketServer.StartError.self) { try server.start() }
+        var after = stat()
+        #expect(lstat(path, &after) == 0)
+        #expect(after.st_ino == before.st_ino)
+    }
+
     @Test func aLineThatIsNotARequestGetsABadRequestError() async throws {
         let h = try Harness()
         let fd = try AgentLinkClient.connect(h.server.path)
@@ -220,7 +244,9 @@ import Testing
         let listed = try await h.client.accounts().last
         #expect(listed?.status == "not_https")
         #expect(listed?.setup == "Connect it again with an https address")
-        await #expect(throws: AgentLinkError.self) { _ = try await h.client.open(model: "stub-model", account: "old") }
+        let opened = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, account: "old", model: "stub-model")))
+        #expect(opened.error == AgentLinkError(code: "refused",
+                                               message: "old's base URL is not https; connect it again with an https address."))
     }
 
     // A redirect is held to the same rule as the address it came from: one to plain http off this Mac is not
@@ -272,6 +298,50 @@ import Testing
         let id = try await a.client.open(model: "stub-model", account: "stub")
         #expect(await drain(a.client.send(id, "hello")).error == nil)
         #expect(stub.requests.map { $0["auth_sha256"] as? String } == [sha256("Bearer sk-home-a")])
+    }
+
+    // A reconnect whose old key cannot be deleted still binds the new key, and names the old item - never its
+    // value - so it can be deleted by hand.
+    @Test func anOldKeyThatCannotBeDeletedIsNamed() async throws {
+        let stub = try Stub()
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-old")
+        let oldItem = try #require(try saved(h)["stub"]?.keyItem)
+        h.keys.deleteFails = true
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "stub", provider: "api",
+                                                  baseURL: "http://127.0.0.1:\(stub.port)/v1", key: "sk-new")))
+        #expect(r.error == nil)
+        #expect(r.events.last?.event == .done)
+        #expect(r.events.last?.message == "The old key could not be deleted; it stays in the login Keychain, unused, "
+                + "as service agent-link, account \(oldItem).")
+        #expect(try saved(h)["stub"]?.keyItem != oldItem)
+        #expect(Set(h.keys.values) == ["sk-old", "sk-new"])
+    }
+
+    // A send whose call was cancelled before its turn started sends nothing: the stop that cancelling brings
+    // found no turn yet, so the turn must not start after it.
+    @Test func aCancelledSendStartsNoTurn() async throws {
+        let stub = try Stub()
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-test-123")
+        let owner = 4_242
+        h.daemon.opened(owner: owner)
+        let events = Guarded<[Event]>([])
+        await h.daemon.handle(Request(id: "o1", call: .open, account: "stub", model: "stub-model"), owner: owner) { e in
+            events.with { $0.append(e) }
+        }
+        let id = try #require(events.with { $0.first?.sessionId })
+        let sent = Guarded<[Event]>([])
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await h.daemon.handle(Request(id: "s1", call: .send, sessionId: id, text: "hello"), owner: owner) { e in
+                sent.with { $0.append(e) }
+            }
+        }.value
+        #expect(sent.with { $0.map(\.event) } == [.error])
+        #expect(sent.with { $0.first?.message } == "The call was cancelled.")
+        #expect(stub.requests.isEmpty)
+        h.daemon.closeAll(owner: owner)
     }
 
     // A reconnect whose accounts file cannot be saved leaves the account with its old address and its old key,

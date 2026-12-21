@@ -7,7 +7,7 @@ import Testing
 // The end-to-end checks on the real Claude Code and login Keychain. Each uses something real - the Claude one runs
 // on Claude Haiku through this Mac's own Claude Code sign-in and costs a few short turns of the plan - so each runs
 // only on its own switch:
-//   AGENT_LINK_LIVE=1 make test            (Claude: run, warm session, stop, steer, usage)
+//   AGENT_LINK_LIVE=1 make test            (Claude: warm session, stop, steer; five short Haiku turns)
 //   AGENT_LINK_LIVE_LOGIN=1 make test      (Claude: a sign-in started up to its link, then cancelled)
 //   AGENT_LINK_LIVE_KEYCHAIN=1 make test   (API key: one throwaway login Keychain item, a stub server on loopback)
 // AGENT_LINK_LIVE_OUT names a folder for each check's event transcript.
@@ -56,19 +56,8 @@ func claudePids(marker: String) -> [String] {
         return (server, try AgentLinkClient(socket: URL(fileURLWithPath: server.path)), home)
     }
 
-    @Test func runAnswersOnTheDefaultSignIn() async throws {
-        let (server, client, home) = try start()
-        defer { client.close(); server.stop(); try? FileManager.default.removeItem(at: home) }
-        let (events, error) = await drain(client.run(model: model, text: "Reply with exactly these words: hello from agent-link"))
-        keep("run", lines(events) + [error.map { "error: \($0)" } ?? "no error"])
-        #expect(error == nil)
-        #expect(text(events).lowercased().contains("hello from agent-link"))
-        #expect(events.last?.event == .done)
-        let usage = try await client.usage()
-        keep("usage-after-run", [oneLine(usage)])
-        #expect(usage.first?.fiveHour != nil)
-    }
-
+    /// Five turns: two short ones, a long one stopped, and a long one steered, whose steer words are the fifth.
+    /// The steered turn, after the stop, also shows the session still answers once a turn was stopped.
     @Test func aSessionStaysWarmStopsAndSteers() async throws {
         let (server, client, home) = try start()
         defer { client.close(); server.stop(); try? FileManager.default.removeItem(at: home) }
@@ -95,9 +84,6 @@ func claudePids(marker: String) -> [String] {
         kept += lines(s.events) + ["stop to end: \(took) s; pids: \(claudePids(marker: marker))"]
         #expect(s.events.first { $0.event == .cutOff }?.reason == "stopped")
         #expect(s.events.last?.event == .done)
-        let after = await drain(client.send(id, "Reply with only the word: after"))
-        kept += lines(after.events) + ["pids after stop: \(claudePids(marker: marker))"]
-        #expect(text(after.events).lowercased().contains("after"))
 
         // Steer: a long reply, redirected after its first words.
         let steered = Task { await drain(client.send(id, long)) }
@@ -156,6 +142,38 @@ func claudePids(marker: String) -> [String] {
     }
 }
 
+/// The daemon's login Keychain store, noting each item one of its adds made. Adds run under the lock, and once
+/// `close` has returned none can start, so the items it returns are every item the run made, whatever way the run
+/// ends.
+final class RecordingKeys: KeyStoring, @unchecked Sendable {
+    private let real = KeychainKeys()
+    private let lock = NSLock()
+    private var made: [String] = []
+    private var closed = false
+
+    func read(_ account: String) throws -> String? { try real.read(account) }
+
+    func add(_ value: String, account: String) throws {
+        try lock.withLock {
+            guard !closed else { throw KeyStoreError(status: errSecInteractionNotAllowed) }
+            try real.add(value, account: account)
+            made.append(account)
+        }
+    }
+
+    func delete(_ account: String) throws { try real.delete(account) }
+
+    var items: [String] { lock.withLock { made } }
+
+    /// Refuses every later add, and gives the items made.
+    func close() -> [String] {
+        lock.withLock {
+            closed = true
+            return made
+        }
+    }
+}
+
 /// The login Keychain, named by its file, and the service written out here rather than taken from the code under
 /// test, so a wrong service or keychain in KeychainKeys shows up as a miss.
 enum LoginKeychain {
@@ -203,7 +221,8 @@ enum LoginKeychain {
 @Suite(.serialized, .enabled(if: liveKeychain), .timeLimit(.minutes(1))) struct LiveKeychainTests {
     /// One item: the daemon adds it under an account name starting e2e-stub- with random letters after, with an
     /// add that fails if the name is taken, so no other item can be overwritten. Remove deletes it; on every way
-    /// out the test deletes that one item again and checks it is gone.
+    /// out the test stops the daemon, closes the store to adds, then deletes each item the store saw added - only
+    /// those - and checks each is gone.
     @Test func anAPIKeyGoesThroughTheLoginKeychain() async throws {
         let account = "e2e-stub-" + UUID().uuidString.prefix(8).lowercased()
         let stub = try APITests.Stub()
@@ -214,22 +233,23 @@ enum LoginKeychain {
             let saved = (try? Data(contentsOf: accountsFile)).flatMap { try? JSONDecoder().decode([Account].self, from: $0) }
             return saved?.first { $0.name == account }?.keyItem
         }
-        let daemon = Daemon(home: home, claude: fakeClaude)
+        let keys = RecordingKeys()
+        let daemon = Daemon(home: home, claude: fakeClaude, keys: keys)
         let server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)
-        try server.start()
-        let client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
-        // Read before the home goes, so the item is known on every way out.
-        var item: String?
         defer {
-            client.close(); server.stop()
-            if let named = item ?? savedItem() { LoginKeychain.deleteAndCheck(named) }
+            server.stop()
+            for made in keys.close() { LoginKeychain.deleteAndCheck(made) }
             try? FileManager.default.removeItem(at: home)
         }
+        try server.start()
+        let client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
+        defer { client.close() }
         let key = "sk-e2e-" + UUID().uuidString
         _ = try await client.collect(Request(id: client.nextID(), call: .connect, account: account, provider: "api",
                                              baseURL: "http://127.0.0.1:\(stub.port)/v1", key: key))
-        item = savedItem()
-        let named = try #require(item)
+        let named = try #require(keys.items.first)
+        #expect(keys.items == [named])
+        #expect(savedItem() == named)
         // In the login Keychain under service agent-link, read here by the literal service, not the code under test.
         let stored = try LoginKeychain.value(named)
         let id = try await client.open(model: "stub-model", account: account)

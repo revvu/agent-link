@@ -38,6 +38,15 @@ public final class Daemon: @unchecked Sendable {
         var shuttingDown = false
 
         func gone(_ owner: Int) -> Bool { shuttingDown || !liveOwners.contains(owner) }
+
+        /// Takes the session out of the registry and marks it closed under this same lock, so a removal that no
+        /// longer finds it can never forget the account's usage before the session stops recording; `close` then
+        /// ends its process outside the lock.
+        mutating func take(_ id: String) -> AgentSession? {
+            let session = sessions.removeValue(forKey: id)?.session
+            session?.beginClose()
+            return session
+        }
     }
 
     private let state = Guarded(State())
@@ -103,15 +112,15 @@ public final class Daemon: @unchecked Sendable {
             _ = session.stop()
             emit(Event(id: r.id, event: .done, sessionId: session.id))
         case .close:
-            let entry = state.with { s -> Entry? in
+            let closing = state.with { s -> AgentSession? in
                 guard let id = r.sessionId, s.sessions[id]?.owner == owner else { return nil }
-                return s.sessions.removeValue(forKey: id)
+                return s.take(id)
             }
-            guard let entry else {
+            guard let closing else {
                 return emit(.error(r.id, .unknownSession, "No session \(r.sessionId ?? "(none)") on this connection."))
             }
-            entry.session.close()
-            emit(Event(id: r.id, event: .done, sessionId: entry.session.id))
+            closing.close()
+            emit(Event(id: r.id, event: .done, sessionId: closing.id))
         case .run:
             guard let text = r.text else { return emit(.error(r.id, .badRequest, "run needs text.")) }
             guard let session = await open(r, owner: owner, emit: emit) else { return }
@@ -121,7 +130,7 @@ public final class Daemon: @unchecked Sendable {
             } onCancel: {
                 _ = session.stop()
             }
-            state.with { _ = $0.sessions.removeValue(forKey: session.id) }
+            state.with { _ = $0.take(session.id) }
             session.close()
         }
     }
@@ -132,7 +141,7 @@ public final class Daemon: @unchecked Sendable {
         let (mine, logins) = state.with { s -> ([AgentSession], [ClaudeLogin]) in
             s.liveOwners.remove(owner)
             let ids = s.sessions.filter { $0.value.owner == owner }.map(\.key)
-            let sessions = ids.compactMap { s.sessions.removeValue(forKey: $0)?.session }
+            let sessions = ids.compactMap { s.take($0) }
             let logins = s.logins.values.filter { $0.owner == owner }.compactMap(\.login)
             return (sessions, logins)
         }
@@ -144,8 +153,8 @@ public final class Daemon: @unchecked Sendable {
     public func closeEverything() {
         let (all, logins) = state.with { s -> ([AgentSession], [ClaudeLogin]) in
             s.shuttingDown = true
-            defer { s.sessions = [:] }
-            return (s.sessions.values.map(\.session), s.logins.values.compactMap(\.login))
+            let ids = Array(s.sessions.keys)
+            return (ids.compactMap { s.take($0) }, s.logins.values.compactMap(\.login))
         }
         for s in all { s.close() }
         for l in logins { l.cancel() }
@@ -285,9 +294,14 @@ public final class Daemon: @unchecked Sendable {
             return emit(.error(r.id, .failed, "Could not save the account: \(error). \(name) is as it was."
                                + (cleaned ? "" : " An unused key item \(item) stays in the login Keychain.")))
         }
-        // Nothing names the old item now; one that cannot be deleted is an unused item, not a wrong pairing.
-        if let previous = old?.keyItem { try? keys.delete(previous) }
-        emit(Event(id: r.id, event: .done))
+        // Nothing names the old item now; one that cannot be deleted is an unused item, not a wrong pairing, and
+        // the call names it (never its value) so it can be deleted by hand.
+        var leftover: String?
+        if let previous = old?.keyItem, (try? keys.delete(previous)) == nil {
+            leftover = "The old key could not be deleted; it stays in the login Keychain, unused, as service agent-link, "
+                + "account \(previous)."
+        }
+        emit(Event(id: r.id, event: .done, message: leftover))
     }
 
     /// Called holding the account's gate.
@@ -313,6 +327,12 @@ public final class Daemon: @unchecked Sendable {
         // Runs after the login process has ended (it is awaited below), and before the caller frees the gate.
         defer { state.with { _ = $0.logins.removeValue(forKey: name) } }
         let folder = accounts.claudeFolder(name)
+        // A folder already there for an account the file does not name may hold an earlier sign-in that was never
+        // saved; this call deletes it only once it is signed out.
+        let existed: Bool
+        do { existed = try Folders.exists(folder) } catch {
+            return emit(.error(r.id, .failed, "Could not check the account's folder: \(error)"))
+        }
         do { try Folders.makePrivate(folder) } catch {
             return emit(.error(r.id, .failed, "Could not make the account's folder: \(error)"))
         }
@@ -350,13 +370,21 @@ public final class Daemon: @unchecked Sendable {
         // Asked again after the last await: a caller that went meanwhile gets no account.
         let stillWanted = !Task.isCancelled && !state.with { $0.gone(owner) }
         guard signedIn, stillWanted else {
-            // An account that was not there before is left as it was: not signed in, with no folder.
+            let why = stillWanted ? "The sign-in for \(name) did not finish." : "The call was cancelled before \(name) was saved."
+            // An account that was not there before is left as it was: not signed in, and with no folder unless one
+            // was there before. A login that exited 0 may have signed in, so its folder goes only once signed out;
+            // when that is uncertain the folder stays, and connect then remove can still sign it out.
             if !known {
-                if exited { _ = await signOut(folder: folder, found: found) }
-                try? FileManager.default.removeItem(at: folder)
+                if exited {
+                    if let failed = await signOut(folder: folder, found: found) {
+                        return emit(.error(r.id, .failed, "\(why) \(name) may still be signed in (\(failed)): its folder "
+                                           + "stays in \(folder.path); connect \(name) again, then remove it to sign it out."))
+                    }
+                } else if !existed {
+                    try? FileManager.default.removeItem(at: folder)
+                }
             }
-            return emit(.error(r.id, .failed, stillWanted ? "The sign-in for \(name) did not finish."
-                                                         : "The call was cancelled before \(name) was saved."))
+            return emit(.error(r.id, .failed, why))
         }
         do {
             try accounts.add(Account(name: name, provider: Provider.claude))
@@ -411,7 +439,7 @@ public final class Daemon: @unchecked Sendable {
         }
         let open = state.with { s -> [AgentSession] in
             let ids = s.sessions.filter { $0.value.session.account == name }.map(\.key)
-            return ids.compactMap { s.sessions.removeValue(forKey: $0)?.session }
+            return ids.compactMap { s.take($0) }
         }
         for s in open { s.close() }
         if account.provider == Provider.claude {
@@ -420,7 +448,11 @@ public final class Daemon: @unchecked Sendable {
             guard let folder = accounts.configDir(for: account), AccountStore.validName(name) else {
                 return emit(.error(r.id, .refused, "\(name) has no folder of its own."))
             }
-            if FileManager.default.fileExists(atPath: folder.path) {
+            let present: Bool
+            do { present = try Folders.exists(folder) } catch {
+                return emit(.error(r.id, .failed, "Could not check \(name)'s folder; the account is kept: \(error)"))
+            }
+            if present {
                 guard let found = await findClaude() else {
                     return emit(.error(r.id, .notReady, "Install Claude Code to sign \(name) out; the account is kept."))
                 }

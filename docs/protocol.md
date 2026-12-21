@@ -19,8 +19,9 @@ session of their own connection; another connection's session is `unknown_sessio
 started a sign-in can send its `code`. When a connection closes, its sessions close, its running calls stop and its
 sign-ins are cancelled, including any still starting at that moment.
 
-One `connect`, `remove` or `open` of an account runs at a time. A second `connect` of a Claude account whose
-sign-in is running, or a `remove` or `open` of it meanwhile, is `busy`.
+One `connect`, `remove` or `open` of an account runs at a time. A `connect` of a Claude account is `busy` while a
+sign-in, `remove` or `open` of that account runs, and a `remove` or `open` is `busy` while its sign-in runs; other
+calls on one account wait their turn.
 
 | call | fields | events before `done` |
 | --- | --- | --- |
@@ -55,7 +56,9 @@ sign-in is running, or a `remove` or `open` of it meanwhile, is `busy`.
 3. The call sends `open_url` with `url`: the client opens it in a browser. The daemon never opens one itself.
 4. When the call sends `paste_code`, send a second `connect` for the same account with `code`.
 5. The first call ends with `done` once Claude Code reports the account signed in, or `error` otherwise. A sign-in
-   that does not finish leaves no account and no folder behind.
+   that does not finish leaves no account. Its folder is deleted when this call made it and it is not signed in.
+   A folder that was there before is left as it was. When the login ended but Claude Code cannot confirm the
+   folder signed out, it stays too, and the `error` names it: `connect` that account again, then `remove` it.
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.
@@ -73,7 +76,15 @@ item's name together in one write of the accounts file, and only then deletes th
 account never pairs one server's address with another server's key, even when the write fails or the daemon stops
 part way, and two agent-link homes with an account of the same name keep separate keys.
 
-A new Claude account that signs in but cannot be saved is signed out again and its folder deleted.
+A new Claude account that signs in but cannot be saved is signed out again and its folder deleted. If it cannot be
+signed out for certain, the folder stays and the `error` says so, as above.
+
+When a replaced key's old item cannot be deleted, `connect` still ends with `done`, and that `done` carries a
+`message` naming the unused item (service `agent-link` and its account name, never the key) so it can be deleted
+by hand.
+
+A folder or accounts file whose presence cannot be read, for example because a folder above it cannot be opened, is
+never taken for absent: the call ends with `error` and nothing is removed.
 
 ## Events
 
@@ -87,7 +98,7 @@ A new Claude account that signs in but cannot be saved is signed out again and i
 | `open_url` | `url` |
 | `paste_code` | |
 | `accounts` | `accounts`: a list of `{name, provider, status, setup, baseURL}` |
-| `done` | |
+| `done` | optional `message`, after `connect`: a note, such as an old key item that could not be deleted |
 | `error` | `code`, `message` |
 
 A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds. Usage comes only from Claude

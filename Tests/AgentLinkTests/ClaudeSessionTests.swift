@@ -193,10 +193,39 @@ import Testing
         #expect(text(r.events) == "Reply to: hello.")
     }
 
+    // A send whose call was cancelled before its turn started gives Claude Code no prompt, and the session takes
+    // the next send as usual.
+    @Test func aCancelledSendStartsNoTurn() async throws {
+        let h = try Harness()
+        let owner = 4_243
+        h.daemon.opened(owner: owner)
+        defer { h.daemon.closeAll(owner: owner) }
+        let events = Guarded<[Event]>([])
+        await h.daemon.handle(Request(id: "o1", call: .open, model: "claude-haiku-5-5"), owner: owner) { e in
+            events.with { $0.append(e) }
+        }
+        let id = try #require(events.with { $0.first?.sessionId })
+        let sent = Guarded<[Event]>([])
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await h.daemon.handle(Request(id: "s1", call: .send, sessionId: id, text: "hello"), owner: owner) { e in
+                sent.with { $0.append(e) }
+            }
+        }.value
+        #expect(sent.with { $0.map(\.event) } == [.error])
+        #expect(sent.with { $0.first?.message } == "The call was cancelled.")
+        let next = Guarded<[Event]>([])
+        await h.daemon.handle(Request(id: "s2", call: .send, sessionId: id, text: "again"), owner: owner) { e in
+            next.with { $0.append(e) }
+        }
+        #expect(text(next.with { $0 }) == "Reply to: again.")
+    }
+
     // A session that finishes opening after its connection went is closed, not kept.
     @Test func aSessionOpenedForAConnectionThatWentIsClosed() async throws {
         let h = try Harness()
         let gone = 9_999
+        h.daemon.opened(owner: gone)
         h.daemon.closeAll(owner: gone)
         let events = Guarded<[Event]>([])
         await h.daemon.handle(Request(id: "o1", call: .open, model: "claude-haiku-5-5"), owner: gone) { e in
@@ -231,6 +260,11 @@ import Testing
         try await h.client.close(id)
         #expect(await h.waitFor("ended"))
         #expect(try String(contentsOf: file, encoding: .utf8) == "keep me")
+        // A cwd that is not a folder is refused before anything starts.
+        let notAFolder = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, model: "claude-haiku-5-5",
+                                                           cwd: file.path)))
+        #expect(notAFolder.error?.code == "bad_request")
+        #expect(h.logged("launch").count == 1)
     }
 }
 

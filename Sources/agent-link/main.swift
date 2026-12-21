@@ -69,8 +69,9 @@ enum Terminal {
 /// Read by the signal handler, which can take no lock: tcsetattr and _exit are safe to call from one.
 nonisolated(unsafe) private var interruptedSettings = termios()
 
+/// TCSAFLUSH also drops what was typed but not yet read, so part of a hidden key never reaches the shell.
 private func restoreAndExit(_ signal: Int32) {
-    tcsetattr(STDIN_FILENO, TCSANOW, &interruptedSettings)
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &interruptedSettings)
     _exit(128 + signal)
 }
 
@@ -150,9 +151,10 @@ struct Connect: AsyncParsableCommand {
                 guard let key = readSecretLine(prompt: "Key for \(name): "), !key.isEmpty else {
                     fail("Give the key on standard input.")
                 }
-                _ = try await c.collect(Request(id: c.nextID(), call: .connect, account: name, provider: "api",
-                                                baseURL: baseURL, key: key))
+                let events = try await c.collect(Request(id: c.nextID(), call: .connect, account: name, provider: "api",
+                                                         baseURL: baseURL, key: key))
                 print("Saved \(name).")
+                if let note = events.last?.message { FileHandle.standardError.write(Data("agent-link: \(note)\n".utf8)) }
             case "claude":
                 for try await e in c.call(Request(id: c.nextID(), call: .connect, account: name, provider: "claude")) {
                     switch e.event {

@@ -33,8 +33,9 @@ public enum Provider {
     public static let api = "api"
 }
 
-/// The accounts file and the account folders under the agent-link home. Holds names, providers and base URLs only:
-/// a Claude account's sign-in lives in its own folder, kept by Claude Code; an API key lives in the login Keychain.
+/// The accounts file and the account folders under the agent-link home. Holds names, providers, base URLs and key
+/// item names only: a Claude account's sign-in lives in its own folder, kept by Claude Code; an API key lives in
+/// the login Keychain, in the item its account names.
 public final class AccountStore: @unchecked Sendable {
     public let home: URL
     private let lock = NSLock()
@@ -79,7 +80,7 @@ public final class AccountStore: @unchecked Sendable {
     }
 
     private func saved() throws -> [Account] {
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard try Folders.exists(file) else { return [] }
         return try JSONDecoder().decode([Account].self, from: Data(contentsOf: file))
     }
 
@@ -92,6 +93,16 @@ public final class AccountStore: @unchecked Sendable {
 }
 
 enum Folders {
+    /// Whether something is at `url`. Only a lookup that says no such file means absent; any other failure, such
+    /// as a folder above it that cannot be read, throws, so it is never taken for nothing there.
+    static func exists(_ url: URL) throws -> Bool {
+        var st = stat()
+        if lstat(url.path, &st) == 0 { return true }
+        let code = errno
+        if code == ENOENT { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO, userInfo: [NSFilePathErrorKey: url.path])
+    }
+
     /// Makes `url` and any missing parents, and sets `url` itself to 0700.
     static func makePrivate(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

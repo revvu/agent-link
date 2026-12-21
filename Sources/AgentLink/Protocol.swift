@@ -177,8 +177,9 @@ public struct Event: Codable, Equatable, Sendable {
     public var usage: [Usage]?
     /// cut_off: stopped, limit or exited.
     public var reason: String?
-    /// error: a stable code (see docs/protocol.md) and a sentence.
+    /// error: a stable code (see docs/protocol.md).
     public var code: String?
+    /// error: the sentence saying why; done after connect: a note, when there is one.
     public var message: String?
 
     public init(id: String, event: EventKind, sessionId: String? = nil, text: String? = nil, name: String? = nil,

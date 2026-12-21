@@ -46,8 +46,21 @@ public final class SocketServer: @unchecked Sendable {
         var old = stat()
         if lstat(path, &old) == 0 {
             guard old.st_mode & S_IFMT == S_IFSOCK else { throw give(-1, "\(path) is not a socket; it is left as it is.") }
-            guard !Self.answers(&addr) else { throw give(-1, "Something is already listening at \(path).") }
-            if unlink(path) != 0, errno != ENOENT { throw give(-1, "Could not remove the old socket \(path): errno \(errno)") }
+            switch Self.probe(&addr) {
+            case .listening: throw give(-1, "Something is already listening at \(path).")
+            case .unknown(let code): throw give(-1, "Could not tell whether anything listens at \(path) (errno \(code)); it is left as it is.")
+            case .stale: break
+            }
+            // Removed only if it is still the very socket found stale, not one bound there since.
+            var now = stat()
+            if lstat(path, &now) == 0 {
+                guard now.st_dev == old.st_dev, now.st_ino == old.st_ino else {
+                    throw give(-1, "\(path) changed while it was checked; it is left as it is.")
+                }
+                if unlink(path) != 0, errno != ENOENT { throw give(-1, "Could not remove the old socket \(path): errno \(errno)") }
+            } else if errno != ENOENT {
+                throw give(-1, "Could not read \(path): errno \(errno)")
+            }
         } else if errno != ENOENT {
             throw give(-1, "Could not read \(path): errno \(errno)")
         }
@@ -74,16 +87,28 @@ public final class SocketServer: @unchecked Sendable {
         thread.start()
     }
 
-    /// Whether a connect to the socket at `addr` succeeds, that is, whether something listens there.
-    private static func answers(_ addr: inout UnixAddress) -> Bool {
-        let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard probe >= 0 else { return false }
-        defer { Darwin.close(probe) }
-        return withUnsafePointer(to: &addr.raw) {
+    enum Probe: Equatable {
+        case listening
+        /// Refused: a socket file no process listens on.
+        case stale
+        /// The probe could not tell, with this errno.
+        case unknown(Int32)
+    }
+
+    /// Connects to the socket at `addr` to see whether something listens there. Only a refused connect, or no file
+    /// there any more, proves it stale; anything else that fails is unknown, and the file is then left alone.
+    static func probe(_ addr: inout UnixAddress) -> Probe {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .unknown(errno) }
+        defer { Darwin.close(fd) }
+        let result = withUnsafePointer(to: &addr.raw) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
-        } == 0
+        }
+        if result == 0 { return .listening }
+        let code = errno
+        return code == ECONNREFUSED || code == ENOENT ? .stale : .unknown(code)
     }
 
     /// Stops accepting, ends every connection, closes every session, removes this server's own socket file and

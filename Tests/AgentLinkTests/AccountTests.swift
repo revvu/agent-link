@@ -1,4 +1,5 @@
 import AgentLink
+@testable import AgentLinkDaemon
 import Foundation
 import Testing
 
@@ -123,6 +124,12 @@ import Testing
         #expect(r.error?.code == "failed")
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
         #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+        // Once logout works, the same remove finishes.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("keep-signed-in"))
+        let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(again.error == nil)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(try await h.client.accounts().map(\.name) == ["default"])
     }
 
     // A failed logout whose result cannot be read either (auth status fails too) is not taken for signed out: the
@@ -138,6 +145,74 @@ import Testing
         #expect(r.error?.code == "failed")
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
         #expect(try await h.client.usage().map(\.account) == ["default", "work"])
+        // Once logout works, the same remove finishes.
+        for marker in ["keep-signed-in", "status-fails"] {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(marker))
+        }
+        let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(again.error == nil)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(try await h.client.usage().map(\.account) == ["default"])
+    }
+
+    // A folder whose presence cannot be read (a folder above it is unreadable) is not taken for absent: remove
+    // runs no logout, keeps the account, and finishes once the folder can be read again.
+    @Test func aFolderThatCannotBeCheckedKeepsTheAccount() async throws {
+        let h = try Harness()
+        _ = await connect(h, "work", code: "good")
+        let parent = h.home.appendingPathComponent("accounts/claude")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parent.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(r.error?.code == "failed")
+        #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }.isEmpty)
+        #expect(try await h.client.usage().map(\.account) == ["default", "work"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        let again = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(again.error == nil)
+        #expect(try await h.client.usage().map(\.account) == ["default"])
+    }
+
+    // An accounts file whose presence cannot be read is not taken for no file, which a later save would overwrite.
+    @Test func anAccountsFileThatCannotBeCheckedIsAnError() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
+        let store = AccountStore(home: home)
+        try store.add(Account(name: "work", provider: Provider.claude))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: home.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
+            try? FileManager.default.removeItem(at: home)
+        }
+        #expect(throws: POSIXError.self) { try store.list() }
+    }
+
+    // A folder left by an earlier sign-in that was never saved is not deleted while it may still be signed in:
+    // here the login exits 0 but its status cannot be read, and the logout fails, so the folder stays and the
+    // error says how to sign it out.
+    @Test func aSignInWhoseSignOutIsUncertainKeepsItsFolder() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for marker in ["keep-signed-in", "status-fails"] {
+            try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
+        }
+        let (_, error) = await connect(h, "work", code: "good")
+        #expect(error?.code == "failed")
+        #expect(error?.message.hasSuffix("connect work again, then remove it to sign it out.") == true)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
+        #expect(try await h.client.usage().map(\.account) == ["default"])
+    }
+
+    // A sign-in that fails in a folder that was there before leaves that folder as it was.
+    @Test func aFailedSignInLeavesAFolderThatWasThereBefore() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "yes".write(to: folder.appendingPathComponent("signed-in"), atomically: true, encoding: .utf8)
+        let (_, error) = await connect(h, "work", code: "wrong")
+        #expect(error?.code == "failed")
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
+        #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }.isEmpty)
     }
 
     // A new account that signed in but could not be saved is signed out and its folder deleted, since remove could
