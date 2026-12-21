@@ -9,7 +9,18 @@ The Swift types in `Sources/AgentLink/Protocol.swift` are this document in code;
 ## Requests
 
 Every request has an `id` the client chooses and a `call`. Every event that answers it carries the same `id`, so
-one connection can run several calls at once. A call ends with exactly one `done` or one `error` event.
+one connection can run several calls at once. A call ends with exactly one `done` or one `error` event. An `id`
+is unique among a connection's running calls: a second request with the `id` of a call still running gets
+`bad_request` under that `id`, and the running call goes on. A line that is not a request gets `bad_request`, under
+its `id` when it has one.
+
+Sessions and sign-ins belong to the connection that started them. `send`, `steer`, `stop` and `close` name a
+session of their own connection; another connection's session is `unknown_session`. Only the connection that
+started a sign-in can send its `code`. When a connection closes, its sessions close, its running calls stop and its
+sign-ins are cancelled, including any still starting at that moment.
+
+One `connect`, `remove` or `open` of an account runs at a time. A second `connect` of a Claude account whose
+sign-in is running, or a `remove` or `open` of it meanwhile, is `busy`.
 
 | call | fields | events before `done` |
 | --- | --- | --- |
@@ -48,6 +59,12 @@ one connection can run several calls at once. A call ends with exactly one `done
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.
+The account is removed only once all of that is done: when Claude Code is missing, the logout leaves the account
+signed in, the folder cannot be deleted or the key cannot be deleted, `remove` ends with `error`, the account stays
+listed, and `remove` can be sent again.
+
+`connect` of an API account saves the key, then the account's `baseURL`; if the account cannot be saved, the old
+key is put back, so an account never pairs one server's address with another server's key.
 
 ## Events
 
@@ -57,7 +74,7 @@ deletes its folder. API accounts keep their key in the login Keychain under serv
 | `text` | `text`: the next piece of the reply |
 | `tool_call` | `name`, `input`: a tool the agent called (it runs the tool itself, through the app's MCP server) |
 | `usage` | `usage`: a list of `{account, provider, status, fiveHour, sevenDay, readAt}` |
-| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit) or `exited` (the agent ended mid-turn) |
+| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit) or `exited` (the agent ended mid-turn, or an API server's stream stopped before it said the reply was finished) |
 | `open_url` | `url` |
 | `paste_code` | |
 | `accounts` | `accounts`: a list of `{name, provider, status, setup, baseURL}` |
@@ -68,12 +85,14 @@ A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds.
 Code's `rate_limit_event` lines, so an account shows no windows until a turn has run on it. agent-link never reads a
 token.
 
-Account `status` is `ready`, `signed_out`, `not_found`, `too_old` or `no_key`; `setup` says what to do when not ready.
+Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `no_key` or `keychain_error` (the login
+Keychain could not be read, for example while it is locked); `setup` says what to do when not ready.
 
 ### Error codes
 
 `bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code is missing, too old or signed out; the
-message is the setup line), `no_key`, `busy` (a turn is already running), `no_turn` (steer with no turn running),
+message is the setup line), `no_key`, `busy` (a turn is already running, or the account is being signed in,
+connected or removed), `no_turn` (steer with no turn running),
 `refused`, `failed`. A client that cannot reach the socket reports `not_running`.
 
 ## Example

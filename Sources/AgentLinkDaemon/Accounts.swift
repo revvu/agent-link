@@ -48,28 +48,29 @@ public final class AccountStore: @unchecked Sendable {
         name.range(of: "^[a-z0-9][a-z0-9-]{0,31}$", options: .regularExpression) != nil
     }
 
-    /// Every account: Claude's default first, then the file's, in the order they were added.
-    public func list() -> [Account] {
-        lock.withLock { [Account(name: Account.defaultName, provider: Provider.claude)] + saved() }
+    /// Every account: Claude's default first, then the file's, in the order they were added. Throws when the file
+    /// is there but cannot be read, so a damaged file is never taken for an empty one and overwritten.
+    public func list() throws -> [Account] {
+        try lock.withLock { [Account(name: Account.defaultName, provider: Provider.claude)] + (try saved()) }
     }
 
-    public func find(_ name: String) -> Account? { list().first { $0.name == name } }
+    public func find(_ name: String) throws -> Account? { try list().first { $0.name == name } }
 
     public func add(_ account: Account) throws {
         try lock.withLock {
-            var all = saved().filter { $0.name != account.name }
+            var all = try saved().filter { $0.name != account.name }
             all.append(account)
             try write(all)
         }
     }
 
     public func remove(_ name: String) throws {
-        try lock.withLock { try write(saved().filter { $0.name != name }) }
+        try lock.withLock { try write(try saved().filter { $0.name != name }) }
     }
 
-    private func saved() -> [Account] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
-        return (try? JSONDecoder().decode([Account].self, from: data)) ?? []
+    private func saved() throws -> [Account] {
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        return try JSONDecoder().decode([Account].self, from: Data(contentsOf: file))
     }
 
     private func write(_ all: [Account]) throws {
@@ -112,12 +113,7 @@ public final class UsageStore: @unchecked Sendable {
             u.sevenDay = sevenDay ?? u.sevenDay
             u.readAt = at.timeIntervalSince1970
             byAccount[account] = u
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            if let data = try? encoder.encode(Array(byAccount.values).sorted { $0.account < $1.account }) {
-                try? data.write(to: file, options: .atomic)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-            }
+            save()
             return u
         }
     }
@@ -127,46 +123,92 @@ public final class UsageStore: @unchecked Sendable {
         lock.withLock { accounts.map { byAccount[$0] ?? Usage(account: $0, provider: Provider.claude) } }
     }
 
+    /// Forgets a removed account's readings, in the file too, so a new account of the same name starts unknown.
     public func forget(_ account: String) {
-        lock.withLock { _ = byAccount.removeValue(forKey: account) }
+        lock.withLock {
+            byAccount.removeValue(forKey: account)
+            save()
+        }
+    }
+
+    /// Called under the lock.
+    private func save() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(Array(byAccount.values).sorted { $0.account < $1.account }) {
+            try? data.write(to: file, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
     }
 }
 
-/// Where API keys are kept. The daemon reads a key only to send it to its own account's server.
+/// Where API keys are kept.
 public protocol KeyStoring: Sendable {
-    func read(_ account: String) -> String?
-    func save(_ value: String, account: String) -> Bool
-    func delete(_ account: String)
+    /// The key, or nil when there is none; throws when the store could not be read.
+    func read(_ account: String) throws -> String?
+    /// Adds the key, or replaces it in place; a failure leaves the old key as it was.
+    func save(_ value: String, account: String) throws
+    /// Deletes the key; succeeds when there was none.
+    func delete(_ account: String) throws
+}
+
+public struct KeyStoreError: Error, CustomStringConvertible {
+    public let status: OSStatus
+    public var description: String {
+        "login Keychain error \(status): " + ((SecCopyErrorMessageString(status, nil) as String?) ?? "unknown")
+    }
 }
 
 /// API keys in the login Keychain under service "agent-link", one item per account; never written to a file.
+/// Every query names the login Keychain itself, not whatever the default keychain or search list is.
 public struct KeychainKeys: KeyStoring {
     public static let service = "agent-link"
-    public init() {}
+    let keychain: SecKeychain?
 
-    private func base(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: Self.service,
-         kSecAttrAccount as String: account]
+    public init() {
+        var ref: SecKeychain?
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Keychains/login.keychain-db").path
+        // SecKeychainOpen is deprecated, but it is the one way to name the login Keychain file itself.
+        keychain = SecKeychainOpen(path, &ref) == errSecSuccess ? ref : nil
     }
 
-    public func read(_ account: String) -> String? {
-        var query = base(account)
+    private func base(_ account: String) throws -> [String: Any] {
+        guard let keychain else { throw KeyStoreError(status: errSecNoSuchKeychain) }
+        return [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.service,
+                kSecAttrAccount as String: account,
+                kSecUseDataProtectionKeychain as String: false,
+                kSecMatchSearchList as String: [keychain]]
+    }
+
+    public func read(_ account: String) throws -> String? {
+        var query = try base(account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = out as? Data else { throw KeyStoreError(status: status) }
         return String(data: data, encoding: .utf8)
     }
 
-    public func save(_ value: String, account: String) -> Bool {
-        SecItemDelete(base(account) as CFDictionary)
-        var add = base(account)
-        add[kSecValueData as String] = Data(value.utf8)
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    public func save(_ value: String, account: String) throws {
+        let data = Data(value.utf8)
+        let query = try base(account)
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw KeyStoreError(status: updated) }
+        var add = query
+        add.removeValue(forKey: kSecMatchSearchList as String)
+        add[kSecUseKeychain as String] = keychain
+        add[kSecValueData as String] = data
+        let added = SecItemAdd(add as CFDictionary, nil)
+        guard added == errSecSuccess else { throw KeyStoreError(status: added) }
     }
 
-    public func delete(_ account: String) {
-        SecItemDelete(base(account) as CFDictionary)
+    public func delete(_ account: String) throws {
+        let status = SecItemDelete(try base(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeyStoreError(status: status) }
     }
 }

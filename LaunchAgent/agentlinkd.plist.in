@@ -6,7 +6,7 @@
 	<string>local.agent-link.agentlinkd</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>@BIN_DIR@/agentlinkd</string>
+		<string>agentlinkd</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -15,6 +15,6 @@
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardErrorPath</key>
-	<string>@LOG@</string>
+	<string>agentlinkd.log</string>
 </dict>
 </plist>

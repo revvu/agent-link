@@ -38,7 +38,8 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         var stopping = false
         /// Words a steer is waiting to send once the interrupted turn has ended.
         var steer: String?
-        var interrupts = 0
+        /// The interrupt sent and not yet answered by the turn's result; its grace timer acts only while it is.
+        var pendingInterrupt: UUID?
     }
 
     private let state: Guarded<(process: ClaudeProcess, turn: Turn?, closed: Bool)>
@@ -64,6 +65,11 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         ClaudeProcess(claude: claude, arguments: arguments, environment: environment, folder: folder)
     }
 
+    private enum Next {
+        case steer(String, ClaudeProcess)
+        case end(stopped: Bool)
+    }
+
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
         let started = state.with { s -> ClaudeProcess? in
             guard !s.closed, s.turn == nil else { return nil }
@@ -77,7 +83,6 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                         closed ? "The session is closed." : "A turn is already running in this session."))
             return
         }
-        defer { state.with { $0.turn = nil } }
         process.write(ClaudeCode.userLine(text))
         var limited = false
         while true {
@@ -101,39 +106,44 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                     }
                 }
             }
-            // A steer waiting on this turn's end sends its words now and keeps reading into the same send,
-            // on a fresh process if the interrupted one had to be replaced.
-            let next = state.with { s -> (steer: String, process: ClaudeProcess)? in
-                guard var turn = s.turn, let words = turn.steer, !s.closed else { return nil }
-                turn.steer = nil
-                turn.stopping = false
-                s.turn = turn
-                if s.process.hasEnded || result == nil { s.process.stop(); s.process = launch() }
-                return (words, s.process)
+            // Decided in one step under the lock, so a steer or stop arriving now either joins this turn or finds
+            // it over: a steer waiting (and no stop) sends its words and keeps reading into this same send, on a
+            // fresh process if the interrupted one had to be replaced; otherwise the turn ends here.
+            let next = state.with { s -> Next in
+                var turn = s.turn ?? Turn()
+                turn.pendingInterrupt = nil
+                if !s.closed, !turn.stopping, let words = turn.steer {
+                    turn.steer = nil
+                    s.turn = turn
+                    if s.process.hasEnded || result == nil { s.process.stop(); s.process = launch() }
+                    return .steer(words, s.process)
+                }
+                s.turn = nil
+                return .end(stopped: turn.stopping || s.closed)
             }
-            if let next {
-                process = next.process
-                process.write(ClaudeCode.userLine(next.steer))
+            let stopped: Bool
+            switch next {
+            case .steer(let words, let p):
+                process = p
+                process.write(ClaudeCode.userLine(words))
                 continue
+            case .end(let s):
+                stopped = s
             }
-            let stopping = state.with { $0.turn?.stopping ?? false }
             switch result {
             case .some(.none):
-                if stopping { emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "stopped")) }
+                if stopped { emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "stopped")) }
                 emit(Event(id: requestID, event: .done, sessionId: id))
             case .some(.some(let error)):
-                if stopping {
-                    emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "stopped"))
-                    emit(Event(id: requestID, event: .done, sessionId: id))
-                } else if limited {
-                    emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "limit"))
+                if stopped || limited {
+                    emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: stopped ? "stopped" : "limit"))
                     emit(Event(id: requestID, event: .done, sessionId: id))
                 } else {
                     await fail(requestID: requestID, emit: emit, detail: error)
                 }
             case .none:
                 // The process ended without a result: replaced on the next send.
-                if stopping || state.with({ $0.closed }) {
+                if stopped {
                     emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "stopped"))
                     emit(Event(id: requestID, event: .done, sessionId: id))
                 } else {
@@ -160,33 +170,45 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         }
     }
 
+    /// Refused once the turn is stopping: a stop wins over every redirect.
     func steer(_ text: String) -> Bool {
-        interrupt { $0.steer = ($0.steer.map { $0 + "\n" } ?? "") + text }
+        interrupt { turn in
+            guard !turn.stopping else { return false }
+            turn.steer = (turn.steer.map { $0 + "\n" } ?? "") + text
+            return true
+        }
     }
 
+    /// Drops any redirect still waiting, so the turn ends stopped.
     func stop() -> Bool {
-        interrupt { $0.stopping = true }
+        interrupt { turn in
+            turn.stopping = true
+            turn.steer = nil
+            return true
+        }
     }
 
     /// Interrupts the running turn through Claude Code's own control request, which ends the turn with a result
-    /// and keeps the process warm. If no result comes within the grace, the process is replaced instead.
-    private func interrupt(_ change: (inout Turn) -> Void) -> Bool {
-        let sent = state.with { s -> (ClaudeProcess, Int)? in
-            guard !s.closed, var turn = s.turn else { return nil }
-            change(&turn)
-            turn.interrupts += 1
-            s.turn = turn
+    /// and keeps the process warm. If no result comes within the grace, the process is replaced instead. One
+    /// interrupt at a time: a second steer joins the one already sent.
+    private func interrupt(_ change: (inout Turn) -> Bool) -> Bool {
+        let sent = state.with { s -> (ClaudeProcess, UUID)?? in
+            guard !s.closed, var turn = s.turn, change(&turn) else { return nil }
+            defer { s.turn = turn }
+            guard turn.pendingInterrupt == nil else { return .some(nil) }
+            let token = UUID()
+            turn.pendingInterrupt = token
             s.process.write(ClaudeCode.interruptLine())
-            return (s.process, turn.interrupts)
+            return .some((s.process, token))
         }
-        guard let (process, count) = sent else { return false }
+        guard let sent else { return false }
+        guard let (process, token) = sent else { return true }
         let grace = interruptGrace
         Task { [weak self] in
             try? await Task.sleep(for: grace)
             guard let self else { return }
-            // Still the same turn's same interrupt, on the same process: it did not end the turn.
-            let stale = self.state.with { s in s.turn?.interrupts == count && s.process === process }
-            if stale { process.stop() }
+            let unanswered = self.state.with { s in s.turn?.pendingInterrupt == token && s.process === process }
+            if unanswered { process.stop() }
         }
         return true
     }
@@ -194,6 +216,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     func close() {
         let process = state.with { s -> ClaudeProcess in
             s.closed = true
+            s.turn?.steer = nil
             return s.process
         }
         process.stop()
@@ -206,22 +229,33 @@ final class APISession: AgentSession, @unchecked Sendable {
     let id: String
     let account: String
     private let client: OpenAIStyleClient
-    private let state: Guarded<(messages: [[String: String]], task: Task<Void, Never>?, stopping: Bool,
-                                steer: String?, running: Bool, closed: Bool)>
+
+    private struct State {
+        var messages: [[String: String]]
+        var task: Task<(reply: String, failure: Error?), Never>?
+        var running = false
+        var stopping = false
+        var steer: String?
+        var closed = false
+    }
+
+    private let state: Guarded<State>
 
     init(id: String, account: String, client: OpenAIStyleClient, system: String?) {
         self.id = id
         self.account = account
         self.client = client
-        let first = system.map { [["role": "system", "content": $0]] } ?? []
-        state = Guarded((first, nil, false, nil, false, false))
+        state = Guarded(State(messages: system.map { [["role": "system", "content": $0]] } ?? []))
     }
+
+    private enum Next { case again, end(stopped: Bool) }
 
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
         let ok = state.with { s -> Bool in
             guard !s.closed, !s.running else { return false }
             s.running = true
             s.stopping = false
+            s.steer = nil
             s.messages.append(["role": "user", "content": text])
             return true
         }
@@ -229,36 +263,50 @@ final class APISession: AgentSession, @unchecked Sendable {
             emit(.error(requestID, .busy, "A turn is already running in this session, or it is closed."))
             return
         }
-        defer { state.with { $0.running = false; $0.task = nil } }
+        let client = self.client
+        let id = self.id
         while true {
-            let messages = state.with { $0.messages }
-            var reply = ""
-            var failure: Error?
-            let task = Task {
-                do {
-                    for try await piece in client.stream(messages: messages) {
-                        reply += piece
-                        emit(Event(id: requestID, event: .text, sessionId: id, text: piece))
+            // Created under the lock, so a stop or close either sees this request and cancels it, or has already
+            // happened and no request starts.
+            let task = state.with { s -> Task<(reply: String, failure: Error?), Never>? in
+                guard !s.stopping, !s.closed else { return nil }
+                let messages = s.messages
+                let t = Task { () -> (reply: String, failure: Error?) in
+                    var reply = ""
+                    do {
+                        for try await piece in client.stream(messages: messages) {
+                            reply += piece
+                            emit(Event(id: requestID, event: .text, sessionId: id, text: piece))
+                        }
+                        return (reply, nil)
+                    } catch {
+                        return (reply, error)
                     }
-                } catch {
-                    failure = error
                 }
+                s.task = t
+                return t
             }
-            state.with { $0.task = task }
-            await task.value
-            // A steer ends the reply where it was and continues the same send with the added words.
-            let steer = state.with { s -> String? in
-                if !reply.isEmpty { s.messages.append(["role": "assistant", "content": reply]) }
-                guard let words = s.steer else { return nil }
-                s.steer = nil
-                s.messages.append(["role": "user", "content": words])
-                return words
+            let outcome: (reply: String, failure: Error?) = await task?.value ?? ("", nil)
+            // A steer ends the reply where it was and continues the same send with the added words; a stop wins.
+            let next = state.with { s -> Next in
+                s.task = nil
+                if !outcome.reply.isEmpty { s.messages.append(["role": "assistant", "content": outcome.reply]) }
+                if !s.stopping, !s.closed, let words = s.steer {
+                    s.steer = nil
+                    s.messages.append(["role": "user", "content": words])
+                    return .again
+                }
+                s.running = false
+                return .end(stopped: s.stopping || s.closed)
             }
-            if steer != nil { continue }
-            if state.with({ $0.stopping }) {
+            guard case .end(let stopped) = next else { continue }
+            if stopped {
                 emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "stopped"))
                 emit(Event(id: requestID, event: .done, sessionId: id))
-            } else if let failure {
+            } else if outcome.failure is TruncatedReply {
+                emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "exited"))
+                emit(Event(id: requestID, event: .done, sessionId: id))
+            } else if let failure = outcome.failure {
                 emit(.error(requestID, .failed, "\(failure)"))
             } else {
                 emit(Event(id: requestID, event: .done, sessionId: id))
@@ -268,24 +316,32 @@ final class APISession: AgentSession, @unchecked Sendable {
     }
 
     func steer(_ text: String) -> Bool {
-        state.with { s -> Task<Void, Never>?? in
-            guard s.running else { return nil }
+        let task = state.with { s -> Task<(reply: String, failure: Error?), Never>?? in
+            guard s.running, !s.stopping, !s.closed else { return nil }
             s.steer = (s.steer.map { $0 + "\n" } ?? "") + text
             return .some(s.task)
-        }.map { $0?.cancel(); return true } ?? false
+        }
+        guard let task else { return false }
+        task?.cancel()
+        return true
     }
 
     func stop() -> Bool {
-        state.with { s -> Task<Void, Never>?? in
+        let task = state.with { s -> Task<(reply: String, failure: Error?), Never>?? in
             guard s.running else { return nil }
             s.stopping = true
+            s.steer = nil
             return .some(s.task)
-        }.map { $0?.cancel(); return true } ?? false
+        }
+        guard let task else { return false }
+        task?.cancel()
+        return true
     }
 
     func close() {
-        state.with { s -> Task<Void, Never>? in
+        state.with { s -> Task<(reply: String, failure: Error?), Never>? in
             s.closed = true
+            s.steer = nil
             return s.task
         }?.cancel()
     }

@@ -2,7 +2,8 @@
 """A stand-in OpenAI-style server on loopback, for the API adapter's tests and live check. It answers
 POST /chat/completions with a streamed reply naming the last user message, and logs each request's path,
 model, messages and the SHA-256 of its Authorization header (never the header) to the file in argv[2].
-It prints the port it listens on as its first line. argv[1]: reply mode, ok or 401."""
+It prints the port it listens on as its first line. argv[1]: reply mode, ok, 401 or truncated (the stream stops after its first piece, with no
+finish_reason and no [DONE], as when a connection drops)."""
 import hashlib, http.server, json, sys
 
 mode, log_path = sys.argv[1], sys.argv[2]
@@ -30,6 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chunk = {"choices": [{"index": 0, "delta": {"content": piece}}]}
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
+            if mode == "truncated":
+                return
         self.wfile.write(b"data: [DONE]\n\n")
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)

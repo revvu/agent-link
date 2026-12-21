@@ -1,14 +1,14 @@
 import Foundation
 
-// Streaming a chat reply from any server that speaks OpenAI's
-// chat/completions protocol. The protocol is small: POST JSON, read `data:` lines until `[DONE]`. Text only here;
-// an app's tools reach Claude through its MCP servers, and API sessions carry none.
+// Streaming a chat reply from any server that speaks OpenAI's chat/completions protocol.
+// Why no library: the protocol is small (POST JSON, read `data:` lines until `[DONE]`), and the Swift clients'
+// request types take no fields beyond their own. Text only: API sessions carry no tools.
 
 /// One client for one OpenAI-style server and model.
 public struct OpenAIStyleClient: Sendable {
     public let baseURL: URL
     public let model: String
-    /// The bearer token, read from the Keychain by the caller; nil for a local server.
+    /// The bearer token; nil for a local server.
     let token: String?
     let session: URLSession
 
@@ -42,14 +42,21 @@ public struct OpenAIStyleClient: Sendable {
                         for try await line in bytes.lines { text += line; if text.count > 500 { break } }
                         throw APIError("HTTP \(http.statusCode): \(text.prefix(300))")
                     }
+                    // Only [DONE] or a choice's finish_reason says the reply is whole; a stream that just stops
+                    // was cut off.
+                    var finished = false
                     for try await line in bytes.lines {
                         switch try ServerSentEvents.read(line) {
-                        case .piece(let s): continuation.yield(s)
+                        case .piece(let s, let done): continuation.yield(s); finished = finished || done
+                        case .finished: finished = true
                         case .done: continuation.finish(); return
                         case .none: break
                         }
                     }
-                    continuation.finish()
+                    if finished { continuation.finish() } else { throw TruncatedReply() }
+                } catch let error as APIError {
+                    // A server may echo the key back in its error; it never leaves the daemon.
+                    continuation.finish(throwing: APIError(redact(error.description)))
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -57,6 +64,16 @@ public struct OpenAIStyleClient: Sendable {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    func redact(_ text: String) -> String {
+        guard let token, !token.isEmpty else { return text }
+        return text.replacingOccurrences(of: token, with: "[key]")
+    }
+}
+
+/// The stream ended without the server saying the reply was finished.
+public struct TruncatedReply: Error, CustomStringConvertible {
+    public var description: String { "The reply ended before the server finished it." }
 }
 
 public struct APIError: Error, CustomStringConvertible {
@@ -67,7 +84,8 @@ public struct APIError: Error, CustomStringConvertible {
 /// Reads chat/completions stream lines: `data: {json}` carries a delta, `data: [DONE]` ends it, and anything else
 /// (blank lines, `: keepalive` comments, `event:` lines) is skipped.
 enum ServerSentEvents {
-    enum Line: Equatable { case piece(String), done }
+    /// A piece of text (with whether its chunk also finished the reply), a finish with no text, or [DONE].
+    enum Line: Equatable { case piece(String, finished: Bool), finished, done }
 
     static func read(_ line: String) throws -> Line? {
         guard line.hasPrefix("data:") else { return nil }
@@ -76,8 +94,11 @@ enum ServerSentEvents {
         guard let data = payload.data(using: .utf8),
               let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if let err = obj["error"] { throw APIError("\(err)") }
-        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
-              let content = (first["delta"] as? [String: Any])?["content"] as? String, !content.isEmpty else { return nil }
-        return .piece(content)
+        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { return nil }
+        let finished = (first["finish_reason"] as? String).map { !$0.isEmpty } ?? false
+        if let content = (first["delta"] as? [String: Any])?["content"] as? String, !content.isEmpty {
+            return .piece(content, finished: finished)
+        }
+        return finished ? .finished : nil
     }
 }

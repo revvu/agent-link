@@ -1,6 +1,7 @@
 import AgentLink
 @testable import AgentLinkDaemon
 import Foundation
+import Security
 
 let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
 let fakeClaude = fixtures.appendingPathComponent("fake-claude").path
@@ -10,8 +11,15 @@ final class MemoryKeys: KeyStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var keys: [String: String] = [:]
     func read(_ account: String) -> String? { lock.withLock { keys[account] } }
-    func save(_ value: String, account: String) -> Bool { lock.withLock { keys[account] = value }; return true }
-    func delete(_ account: String) { lock.withLock { _ = keys.removeValue(forKey: account) } }
+    func save(_ value: String, account: String) { lock.withLock { keys[account] = value } }
+    /// Set to make delete fail as a locked Keychain does.
+    var deleteFails = false
+    func delete(_ account: String) throws {
+        try lock.withLock {
+            if deleteFails { throw KeyStoreError(status: errSecInteractionNotAllowed) }
+            _ = keys.removeValue(forKey: account)
+        }
+    }
 }
 
 /// A daemon on a real socket in a fresh scratch home, with the stand-in claude, and a client connected to it.

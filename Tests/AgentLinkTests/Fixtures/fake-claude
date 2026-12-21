@@ -7,7 +7,8 @@ Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
                          account, when its folder holds signed-in
   auth login             prints the sign-in address and the code prompt as Claude Code 2.1.322 does, reads a code;
                          the code good writes signed-in into CLAUDE_CONFIG_DIR and exits 0, any other exits 1
-  auth logout            removes signed-in from CLAUDE_CONFIG_DIR
+  auth logout            removes signed-in from CLAUDE_CONFIG_DIR; with keep-signed-in in that folder it fails
+                         and leaves the sign-in, as a logout that cannot reach the server would
   -p ... stream-json     answers each user line with a small stream. Words in the line steer it:
                          REPLAY:FILE writes FILE's recorded lines; SLOW sends one delta then waits for an interrupt
                          (IGNORE also ignores the interrupt); LIMIT ends on a rejected rate limit and an error result;
@@ -57,6 +58,8 @@ if args[:1] == ["auth"]:
         print("Login failed.")
         sys.exit(1)
     if args[1:2] == ["logout"]:
+        if config_dir and os.path.exists(os.path.join(config_dir, "keep-signed-in")):
+            sys.exit(1)
         if marker and os.path.exists(marker):
             os.remove(marker)
         sys.exit(0)

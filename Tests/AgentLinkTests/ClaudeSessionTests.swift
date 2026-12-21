@@ -1,4 +1,5 @@
 import AgentLink
+@testable import AgentLinkDaemon
 import Foundation
 import Testing
 
@@ -140,7 +141,7 @@ import Testing
         #expect(broken.error == AgentLinkError(code: "failed", message: "broken"))
     }
 
-    // A recorded Claude Code turn (Haiku 5.5 calling an app's tool, then answering), replayed whole.
+    // A recorded Claude Code turn (Haiku 5.5 calling an MCP tool, then answering), replayed whole.
     @Test func aRecordedTurnYieldsItsToolCallItsTextAndItsUsage() async throws {
         let h = try Harness()
         #expect(try await h.client.usage() == [Usage(account: "default", provider: "claude")])
@@ -176,4 +177,69 @@ import Testing
         let r = await drain(h.client.send("nope", "hi"))
         #expect(r.error?.code == "unknown_session")
     }
+
+    // Review finding connection-ownership: a session answers only the connection that opened it.
+    @Test func anotherConnectionCannotDriveASession() async throws {
+        let h = try Harness()
+        let owner = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        defer { owner.close() }
+        let id = try await owner.open(model: "claude-haiku-5-5")
+        #expect(await drain(h.client.send(id, "hi")).error?.code == "unknown_session")
+        await #expect(throws: AgentLinkError.self) { try await h.client.steer(id, "x") }
+        await #expect(throws: AgentLinkError.self) { try await h.client.stop(id) }
+        await #expect(throws: AgentLinkError.self) { try await h.client.close(id) }
+        let r = await drain(owner.send(id, "hello"))
+        #expect(r.error == nil)
+        #expect(text(r.events) == "Reply to: hello.")
+    }
+
+    // Review finding disconnect-during-open: a session that finishes opening after its connection went is closed,
+    // not kept.
+    @Test func aSessionOpenedForAConnectionThatWentIsClosed() async throws {
+        let h = try Harness()
+        let gone = 9_999
+        h.daemon.closeAll(owner: gone)
+        let events = Guarded<[Event]>([])
+        await h.daemon.handle(Request(id: "o1", call: .open, model: "claude-haiku-5-5"), owner: gone) { e in
+            events.with { $0.append(e) }
+        }
+        #expect(events.with { $0.map(\.event) } == [.error])
+        #expect(h.daemon.openSessionCount == 0)
+        // The process was stopped at once, possibly before the stand-in logged anything; any it did start is gone.
+        for pid in h.logged("launch").compactMap({ $0["pid"] as? Int }) {
+            #expect(await processEnded(pid_t(pid)))
+        }
+    }
+
+    // Intent: open takes the app's system prompt, MCP servers, allowed tools and cwd. A folder the app
+    // names is the app's: the session runs there, and close leaves it and its files alone.
+    @Test func aSessionInTheAppsFolderCallsToolsAndCloseLeavesTheFolder() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("app-project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("notes.txt")
+        try "keep me".write(to: file, atomically: true, encoding: .utf8)
+        let servers: [String: JSONValue] = ["app": .object(["command": .string("/bin/app-tools")])]
+        let id = try await h.client.open(model: "claude-haiku-5-5", system: "Use the tool.", mcpServers: servers,
+                                         allowedTools: ["mcp__app__run_app"], cwd: folder.path)
+        let replay = fixtures.appendingPathComponent("claude-haiku-tool-turn.jsonl").path
+        let turn = await drain(h.client.send(id, "REPLAY:" + replay))
+        #expect(turn.error == nil)
+        #expect(turn.events.first { $0.event == .toolCall }?.name == "mcp__app__run_app")
+        let launch = try #require(h.logged("launch").first)
+        let ran = try #require(launch["cwd"] as? String)
+        #expect(URL(fileURLWithPath: ran).resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path)
+        try await h.client.close(id)
+        #expect(await h.waitFor("ended"))
+        #expect(try String(contentsOf: file, encoding: .utf8) == "keep me")
+    }
+}
+
+/// Waits up to 5 s for the process to be gone.
+func processEnded(_ pid: pid_t) async -> Bool {
+    for _ in 0..<250 {
+        if kill(pid, 0) != 0, errno == ESRCH { return true }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return false
 }

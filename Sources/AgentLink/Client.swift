@@ -14,19 +14,70 @@ public struct AgentLinkError: Error, Equatable, CustomStringConvertible, Sendabl
 /// A connection to agentlinkd. Each call returns its events as a stream that ends after done, and throws on error.
 /// One connection carries any number of calls at once; closing it (or dropping the client) ends them.
 public final class AgentLinkClient: @unchecked Sendable {
-    private let fd: Int32
-    private let lock = NSLock()
-    private var waiting: [String: AsyncThrowingStream<Event, Error>.Continuation] = [:]
-    private var closed = false
-    private var counter = 0
+    private let socket: SocketLine
+    private let calls = Calls()
+    private let counter = NSLock()
+    private var count = 0
+
+    /// The calls waiting for events. Its own object, so the reader thread can end them all even after the client
+    /// itself has gone.
+    final class Calls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: [String: AsyncThrowingStream<Event, Error>.Continuation] = [:]
+        private var ended = false
+
+        /// Adds a call; false when its id is already waiting or the connection has ended.
+        func add(_ id: String, _ c: AsyncThrowingStream<Event, Error>.Continuation) -> AgentLinkError? {
+            lock.withLock {
+                if ended { return AgentLinkError(code: "disconnected", message: "The connection to agentlinkd is closed.") }
+                if waiting[id] != nil { return AgentLinkError(code: "bad_request", message: "A call with id \(id) is already waiting.") }
+                waiting[id] = c
+                return nil
+            }
+        }
+
+        func remove(_ id: String) -> AsyncThrowingStream<Event, Error>.Continuation? {
+            lock.withLock { waiting.removeValue(forKey: id) }
+        }
+
+        func deliver(_ event: Event) {
+            let c = lock.withLock { event.ends ? waiting.removeValue(forKey: event.id) : waiting[event.id] }
+            guard let c else { return }
+            if event.event == .error {
+                c.finish(throwing: AgentLinkError(code: event.code ?? "failed", message: event.message ?? ""))
+                return
+            }
+            c.yield(event)
+            if event.ends { c.finish() }
+        }
+
+        /// Ends every waiting call with `error`, and refuses new ones.
+        func endAll(_ error: AgentLinkError) {
+            let all = lock.withLock { () -> [AsyncThrowingStream<Event, Error>.Continuation] in
+                ended = true
+                defer { waiting = [:] }
+                return Array(waiting.values)
+            }
+            for c in all { c.finish(throwing: error) }
+        }
+    }
 
     /// Connects to the daemon's socket; throws not_running when nothing listens there.
-    public init(socket: URL = AgentLinkHome.socket()) throws {
-        fd = try Self.connect(socket.path)
-        // The reader owns the descriptor's close, so it is closed even when the client went away first.
-        let reader = Thread { [weak self, fd] in
-            Self.read(fd: fd) { self?.deliver($0) } end: { self?.endAll() }
-            Darwin.close(fd)
+    public init(socket path: URL = AgentLinkHome.socket()) throws {
+        socket = SocketLine(fd: try Self.connect(path.path))
+        let (socket, calls) = (self.socket, self.calls)
+        let reader = Thread {
+            var lines = LineReader(fd: socket.fd)
+            while let line = lines.next() {
+                if let e = try? Wire.decode(Event.self, line) {
+                    calls.deliver(e)
+                } else if let id = Wire.id(of: line) {
+                    // An event this client cannot read still ends its call, rather than leaving it waiting.
+                    calls.remove(id)?.finish(throwing: AgentLinkError(code: "failed", message: "agentlinkd sent an event this client cannot read."))
+                }
+            }
+            calls.endAll(AgentLinkError(code: "disconnected", message: "agentlinkd closed the connection."))
+            socket.close()
         }
         reader.name = "agent-link client reader"
         reader.start()
@@ -34,48 +85,35 @@ public final class AgentLinkClient: @unchecked Sendable {
 
     deinit { close() }
 
+    /// Ends every waiting call and the connection.
     public func close() {
-        let first = lock.withLock { () -> Bool in
-            defer { closed = true }
-            return !closed
-        }
-        // shutdown wakes the reader thread's read; it then ends every waiting call and closes the descriptor.
-        if first { Darwin.shutdown(fd, SHUT_RDWR) }
+        calls.endAll(AgentLinkError(code: "disconnected", message: "The connection to agentlinkd was closed."))
+        socket.shutdown()
     }
 
     // MARK: - Calls
 
-    /// Sends one request and streams its events, done included; an error event is thrown instead.
+    /// Sends one request and streams its events, done included; an error event is thrown instead. An id must be
+    /// unique among this connection's waiting calls.
     public func call(_ request: Request) -> AsyncThrowingStream<Event, Error> {
         AsyncThrowingStream { continuation in
-            let sent = lock.withLock { () -> Bool in
-                guard !closed else { return false }
-                waiting[request.id] = continuation
-                return true
-            }
-            guard sent else {
-                continuation.finish(throwing: AgentLinkError(code: "disconnected", message: "The connection to agentlinkd is closed."))
+            let line: Data
+            do { line = try Wire.line(request) } catch {
+                continuation.finish(throwing: AgentLinkError(code: "bad_request", message: "The request is not JSON: \(error)"))
                 return
             }
-            let line = Wire.line(request)
-            let ok = line.withUnsafeBytes { raw -> Bool in
-                var offset = 0
-                while offset < raw.count {
-                    let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
-                    if n <= 0 { return false }
-                    offset += n
-                }
-                return true
+            if let refused = calls.add(request.id, continuation) {
+                continuation.finish(throwing: refused)
+                return
             }
-            if !ok {
-                lock.withLock { _ = waiting.removeValue(forKey: request.id) }
-                continuation.finish(throwing: AgentLinkError(code: "disconnected", message: "Could not write to agentlinkd."))
+            if !socket.write(line) {
+                calls.remove(request.id)?.finish(throwing: AgentLinkError(code: "disconnected", message: "Could not write to agentlinkd."))
             }
         }
     }
 
     /// A fresh request id for this connection.
-    public func nextID() -> String { lock.withLock { counter += 1; return "c\(counter)" } }
+    public func nextID() -> String { counter.withLock { count += 1; return "c\(count)" } }
 
     /// Every event of a call, collected; throws on error.
     public func collect(_ request: Request) async throws -> [Event] {
@@ -133,30 +171,8 @@ public final class AgentLinkClient: @unchecked Sendable {
 
     // MARK: - The connection
 
-    private func deliver(_ event: Event) {
-        let continuation = lock.withLock { () -> AsyncThrowingStream<Event, Error>.Continuation? in
-            event.ends ? waiting.removeValue(forKey: event.id) : waiting[event.id]
-        }
-        guard let continuation else { return }
-        if event.event == .error {
-            continuation.finish(throwing: AgentLinkError(code: event.code ?? "failed", message: event.message ?? ""))
-            return
-        }
-        continuation.yield(event)
-        if event.ends { continuation.finish() }
-    }
-
-    private func endAll() {
-        let all = lock.withLock { () -> [AsyncThrowingStream<Event, Error>.Continuation] in
-            closed = true
-            defer { waiting = [:] }
-            return Array(waiting.values)
-        }
-        for c in all { c.finish(throwing: AgentLinkError(code: "disconnected", message: "agentlinkd closed the connection.")) }
-    }
-
     public static func connect(_ path: String) throws -> Int32 {
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AgentLinkError(code: AgentLinkError.notRunningCode, message: "No socket: errno \(errno).") }
         var addr = try UnixAddress(path)
         let ok = withUnsafePointer(to: &addr.raw) {
@@ -170,15 +186,6 @@ public final class AgentLinkClient: @unchecked Sendable {
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         return fd
-    }
-
-    /// Reads lines until the socket ends, decoding each as an Event; lines that do not decode are skipped.
-    static func read(fd: Int32, _ each: (Event) -> Void, end: () -> Void) {
-        var reader = LineReader(fd: fd)
-        while let line = reader.next() {
-            if let e = try? Wire.decode(Event.self, line) { each(e) }
-        }
-        end()
     }
 }
 

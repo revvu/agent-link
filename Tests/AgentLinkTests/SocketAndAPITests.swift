@@ -21,8 +21,10 @@ import Testing
         let h = try Harness()
         let second = SocketServer(path: h.server.path, daemon: h.daemon)
         #expect(throws: SocketServer.StartError.self) { try second.start() }
-        // The first still answers.
-        #expect(try await h.client.accounts().count == 1)
+        // The first still owns the socket file: a fresh connection reaches it.
+        let fresh = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        defer { fresh.close() }
+        #expect(try await fresh.accounts().count == 1)
     }
 
     @Test func aStaleSocketFileIsReplaced() async throws {
@@ -113,7 +115,7 @@ import Testing
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
         // The key went to the key store, not the accounts file.
-        #expect(h.keys.read("stub") == "sk-test-123")
+        #expect(try h.keys.read("stub") == "sk-test-123")
         let file = try String(contentsOf: h.home.appendingPathComponent("accounts.json"), encoding: .utf8)
         #expect(!file.contains("sk-test-123"))
         #expect(try await h.client.accounts().last == AccountInfo(name: "stub", provider: "api", status: "ready",
@@ -137,7 +139,7 @@ import Testing
         let stub = try Stub()
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
-        h.keys.delete("stub")
+        try h.keys.delete("stub")
         await #expect(throws: AgentLinkError(code: "no_key", message: "No key for stub in the login Keychain.")) {
             _ = try await h.client.open(model: "stub-model", account: "stub")
         }
@@ -158,7 +160,36 @@ import Testing
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .remove, account: "stub"))
-        #expect(h.keys.read("stub") == nil)
+        #expect(try h.keys.read("stub") == nil)
         #expect(try await h.client.accounts().map(\.name) == ["default"])
+    }
+
+    // Review finding removal-false-success: a key that could not be deleted keeps its account, so remove can be
+    // tried again.
+    @Test func aKeyThatCannotBeDeletedKeepsItsAccount() async throws {
+        let stub = try Stub()
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-test-123")
+        h.keys.deleteFails = true
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "stub")))
+        #expect(r.error?.code == "failed")
+        #expect(try await h.client.accounts().map(\.name) == ["default", "stub"])
+        h.keys.deleteFails = false
+        _ = try await h.client.collect(Request(id: h.client.nextID(), call: .remove, account: "stub"))
+        #expect(try await h.client.accounts().map(\.name) == ["default"])
+    }
+
+    // Review finding truncated-stream: a stream that stops with no finish_reason and no [DONE] is a reply cut
+    // off, not a whole one.
+    @Test func aStreamThatStopsEarlyIsCutOff() async throws {
+        let stub = try Stub(mode: "truncated")
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-test-123")
+        let id = try await h.client.open(model: "stub-model", account: "stub")
+        let r = await drain(h.client.send(id, "hello"))
+        #expect(r.error == nil)
+        #expect(text(r.events) == "Stub says: ")
+        #expect(r.events.first { $0.event == .cutOff }?.reason == "exited")
+        #expect(r.events.last?.event == .done)
     }
 }

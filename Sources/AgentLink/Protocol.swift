@@ -212,16 +212,64 @@ public enum ErrorCode: String, Codable, Sendable {
 
 /// One line of the wire: compact JSON with no line break inside (JSONEncoder escapes them in strings).
 public enum Wire {
-    public static func line<T: Encodable>(_ value: T) -> Data {
+    /// Throws when the value cannot be JSON, for example a number that is not finite.
+    public static func line<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var data = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        var data = try encoder.encode(value)
         data.append(0x0A)
         return data
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, _ line: Data) throws -> T {
         try JSONDecoder().decode(type, from: line)
+    }
+
+    /// The id of a line that is JSON but not the type expected, so its call can still be ended.
+    public static func id(of line: Data) -> String? {
+        (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["id"] as? String
+    }
+}
+
+/// One connected socket, shared by its reader and its writers. Whole lines are written under one lock, and the
+/// descriptor is closed under the same lock, so no write lands half-interleaved or on a number the system has
+/// since given to another file.
+public final class SocketLine: @unchecked Sendable {
+    public let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    public init(fd: Int32) { self.fd = fd }
+
+    /// Writes one whole line; false when the socket is closed or the write failed.
+    @discardableResult
+    public func write(_ data: Data) -> Bool {
+        lock.withLock {
+            guard !closed else { return false }
+            return data.withUnsafeBytes { raw -> Bool in
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    if n <= 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+        }
+    }
+
+    /// Ends both directions, which wakes a reader blocked on this socket; the descriptor stays open for it.
+    public func shutdown() {
+        lock.withLock { if !closed { _ = Darwin.shutdown(fd, SHUT_RDWR) } }
+    }
+
+    /// Closes the descriptor once; later writes are refused.
+    public func close() {
+        lock.withLock {
+            guard !closed else { return }
+            closed = true
+            Darwin.close(fd)
+        }
     }
 }
 

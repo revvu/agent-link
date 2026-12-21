@@ -89,4 +89,57 @@ import Testing
         let r = await connect(h, "../escape", code: "good")
         #expect(r.error?.code == "bad_request")
     }
+
+    // Review finding connection-ownership: only the connection that started a sign-in can paste its code.
+    @Test func aSignInCodeIsTakenOnlyFromTheConnectionThatStartedIt() async throws {
+        let h = try Harness()
+        let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        defer { other.close() }
+        var events: [Event] = []
+        var refused: AgentLinkError?
+        for try await e in h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude")) {
+            events.append(e)
+            if e.event == .pasteCode {
+                do {
+                    _ = try await other.collect(Request(id: other.nextID(), call: .connect, account: "work",
+                                                        provider: "claude", code: "good"))
+                } catch let e as AgentLinkError { refused = e }
+                _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "work",
+                                                       provider: "claude", code: "good"))
+            }
+        }
+        #expect(refused?.code == "bad_request")
+        #expect(h.logged("code").map { $0["code"] as? String } == ["good"])
+        #expect(events.last?.event == .done)
+    }
+
+    // Review finding removal-false-success: a logout that leaves the account signed in keeps the account and its
+    // folder, so remove can be tried again.
+    @Test func aLogoutThatFailsKeepsTheAccount() async throws {
+        let h = try Harness()
+        _ = await connect(h, "work", code: "good")
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        try "yes".write(to: folder.appendingPathComponent("keep-signed-in"), atomically: true, encoding: .utf8)
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(r.error?.code == "failed")
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
+        #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+    }
+
+    // Review finding account-operation-races: one sign-in per account at a time; a second is refused before it
+    // starts anything.
+    @Test func aSecondSignInForTheSameAccountIsRefused() async throws {
+        let h = try Harness()
+        let first = h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude"))
+        var it = first.makeAsyncIterator()
+        while let e = try await it.next(), e.event != .pasteCode {}
+        let second = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude")))
+        #expect(second.error?.code == "busy")
+        #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "login"] }.count == 1)
+        _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "work",
+                                               provider: "claude", code: "good"))
+        while let _ = try await it.next() {}
+        #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
+    }
 }
+

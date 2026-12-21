@@ -3,10 +3,15 @@ import Foundation
 
 /// The daemon's unix socket: mode 0600 inside a 0700 folder, and a peer of any other user is turned away even if
 /// it got that far. One thread accepts; each connection gets a thread reading its lines and a task per request.
+///
+/// A lock file beside the socket, held with flock for as long as the server runs, decides which daemon owns the
+/// socket: the holder may replace a socket file left by a daemon that died, and no one else touches it. At stop the
+/// server removes the socket file only if it is still the one this server bound.
 public final class SocketServer: @unchecked Sendable {
     public let path: String
     let daemon: Daemon
-    private var listener: Int32 = -1
+    private let state = Guarded<(listener: Int32, lock: Int32, bound: (dev: dev_t, ino: ino_t)?, connections: [Int: Connection])>(
+        (-1, -1, nil, [:]))
     private let counter = Guarded(0)
 
     public init(path: String, daemon: Daemon) {
@@ -18,55 +23,68 @@ public final class SocketServer: @unchecked Sendable {
         public let description: String
     }
 
-    /// Binds and listens, then accepts on a thread of its own. Refuses to start when another daemon answers on the
-    /// socket; a socket file nobody answers on (a crashed daemon's) is replaced.
+    var lockPath: String { path + ".lock" }
+
+    /// Takes the lock, binds and listens, then accepts on a thread of its own. Refuses to start while another
+    /// daemon holds the lock.
     public func start() throws {
         let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
         try Folders.makePrivate(folder)
         var addr = try UnixAddress(path)
-        if FileManager.default.fileExists(atPath: path) {
-            if let fd = try? AgentLinkClient.connect(path) {
-                Darwin.close(fd)
-                throw StartError(description: "Another agentlinkd is already running at \(path).")
-            }
-            unlink(path)
+        let lock = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw StartError(description: "Could not open \(lockPath): errno \(errno)") }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(lock)
+            throw StartError(description: "Another agentlinkd is already running at \(path).")
         }
+        func give(_ fd: Int32, _ why: String) -> StartError {
+            if fd >= 0 { Darwin.close(fd) }
+            Darwin.close(lock)
+            return StartError(description: why)
+        }
+        // Holding the lock, any socket file here was left by a daemon that is gone.
+        if unlink(path) != 0, errno != ENOENT { throw give(-1, "Could not remove the old socket \(path): errno \(errno)") }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw StartError(description: "socket failed: errno \(errno)") }
+        guard fd >= 0 else { throw give(-1, "socket failed: errno \(errno)") }
         // The 0700 folder keeps other users out between bind and chmod. A umask is not used for this: it is
         // process-wide, and would change the mode of files other threads create meanwhile.
         let bound = withUnsafePointer(to: &addr.raw) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard bound == 0, chmod(path, 0o600) == 0 else {
-            let code = errno
-            Darwin.close(fd)
+        guard bound == 0 else { throw give(fd, "bind \(path) failed: errno \(errno)") }
+        var st = stat()
+        guard chmod(path, 0o600) == 0, lstat(path, &st) == 0 else {
             unlink(path)
-            throw StartError(description: "bind \(path) failed: errno \(code)")
+            throw give(fd, "Could not make \(path) private: errno \(errno)")
         }
         guard listen(fd, 16) == 0 else {
-            Darwin.close(fd)
-            throw StartError(description: "listen failed: errno \(errno)")
+            unlink(path)
+            throw give(fd, "listen failed: errno \(errno)")
         }
-        listener = fd
-        let thread = Thread { [self] in acceptLoop() }
+        state.with { $0 = (fd, lock, (st.st_dev, st.st_ino), [:]) }
+        let thread = Thread { [self] in acceptLoop(fd) }
         thread.name = "agentlinkd accept"
         thread.start()
     }
 
-    /// Stops accepting, closes every session and removes the socket file.
+    /// Stops accepting, ends every connection, closes every session, removes this server's own socket file and
+    /// releases the lock.
     public func stop() {
-        if listener >= 0 {
-            Darwin.shutdown(listener, SHUT_RDWR)
-            Darwin.close(listener)
-            listener = -1
+        let (listener, lock, bound, connections) = state.with { s in
+            defer { s = (-1, -1, nil, [:]) }
+            return s
         }
+        guard listener >= 0 else { return }
+        Darwin.shutdown(listener, SHUT_RDWR)
+        Darwin.close(listener)
         daemon.closeEverything()
-        unlink(path)
+        for c in connections.values { c.socket.shutdown() }
+        var st = stat()
+        if let bound, lstat(path, &st) == 0, st.st_dev == bound.dev, st.st_ino == bound.ino { unlink(path) }
+        Darwin.close(lock)
     }
 
-    private func acceptLoop() {
-        let fd = listener
+    private func acceptLoop(_ fd: Int32) {
         while true {
             let client = accept(fd, nil, nil)
             if client < 0 {
@@ -81,63 +99,70 @@ public final class SocketServer: @unchecked Sendable {
             var on: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             let owner = counter.with { $0 += 1; return $0 }
-            let connection = Connection(fd: client, owner: owner, daemon: daemon)
-            let thread = Thread { connection.serve() }
+            let connection = Connection(socket: SocketLine(fd: client), owner: owner, daemon: daemon)
+            let kept = state.with { s -> Bool in
+                guard s.listener == fd else { return false }
+                s.connections[owner] = connection
+                return true
+            }
+            guard kept else { connection.socket.close(); return }
+            let thread = Thread { [self] in
+                connection.serve()
+                state.with { _ = $0.connections.removeValue(forKey: owner) }
+            }
             thread.name = "agentlinkd connection \(owner)"
             thread.start()
         }
     }
 }
 
-/// One client connection: requests in, events out, writes kept whole by a lock.
+/// One client connection: requests in, events out.
 final class Connection: @unchecked Sendable {
-    let fd: Int32
+    let socket: SocketLine
     let owner: Int
     let daemon: Daemon
-    private let writeLock = NSLock()
-    /// Set under writeLock when the descriptor is closed, so a late event is never written to a reused number.
-    private var closed = false
-    private let tasks = Guarded<[String: Task<Void, Never>]>([:])
+    /// Each running call by its id, with a token so a call that ends removes only its own entry.
+    private let tasks = Guarded<[String: (token: UUID, task: Task<Void, Never>?)]>([:])
 
-    init(fd: Int32, owner: Int, daemon: Daemon) {
-        self.fd = fd
+    init(socket: SocketLine, owner: Int, daemon: Daemon) {
+        self.socket = socket
         self.owner = owner
         self.daemon = daemon
     }
 
     func serve() {
-        var reader = LineReader(fd: fd)
+        var reader = LineReader(fd: socket.fd)
         while let line = reader.next() {
             guard !line.isEmpty else { continue }
             guard let request = try? Wire.decode(Request.self, line) else {
-                let id = (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["id"] as? String ?? ""
-                write(.error(id, .badRequest, "Not a request this daemon knows."))
+                write(.error(Wire.id(of: line) ?? "", .badRequest, "Not a request this daemon knows."))
+                continue
+            }
+            let token = UUID()
+            let reserved = tasks.with { all -> Bool in
+                guard all[request.id] == nil else { return false }
+                all[request.id] = (token, nil)
+                return true
+            }
+            guard reserved else {
+                write(.error(request.id, .badRequest, "A call with id \(request.id) is already running."))
                 continue
             }
             let task = Task { [self] in
                 await daemon.handle(request, owner: owner) { [weak self] e in self?.write(e) }
-                tasks.with { _ = $0.removeValue(forKey: request.id) }
+                tasks.with { all in if all[request.id]?.token == token { all.removeValue(forKey: request.id) } }
             }
-            tasks.with { $0[request.id] = task }
+            tasks.with { all in if all[request.id]?.token == token { all[request.id]?.task = task } }
         }
-        // The client went: its calls stop and its sessions close.
-        for t in tasks.with({ Array($0.values) }) { t.cancel() }
+        // The client went: its calls stop and its sessions and sign-ins end.
+        for t in tasks.with({ all in all.values.compactMap(\.task) }) { t.cancel() }
         daemon.closeAll(owner: owner)
-        writeLock.withLock { closed = true; Darwin.close(fd) }
+        socket.close()
     }
 
     func write(_ event: Event) {
-        let data = Wire.line(event)
-        writeLock.withLock {
-            guard !closed else { return }
-            data.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
-                    if n <= 0 { return }
-                    offset += n
-                }
-            }
-        }
+        let line = (try? Wire.line(event))
+            ?? (try? Wire.line(Event.error(event.id, .failed, "agentlinkd could not encode an event of this call.")))
+        if let line { socket.write(line) }
     }
 }

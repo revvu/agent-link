@@ -25,11 +25,69 @@ func client() throws -> AgentLinkClient {
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("agent-link: \(message)\n".utf8))
+    Terminal.restore()
     Foundation.exit(1)
 }
 
+/// The terminal's settings while a secret is typed with echo off, so a command that ends during that wait (the
+/// sign-in finished in the browser) gives the terminal its echo back.
+enum Terminal {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var saved: termios?
+
+    static func hideEcho() -> Bool {
+        lock.withLock {
+            var current = termios()
+            guard tcgetattr(STDIN_FILENO, &current) == 0 else { return false }
+            saved = current
+            var quiet = current
+            quiet.c_lflag &= ~tcflag_t(ECHO)
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet)
+            return true
+        }
+    }
+
+    static func restore() {
+        lock.withLock {
+            guard var s = saved else { return }
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &s)
+            saved = nil
+        }
+    }
+}
+
 func printJSON<T: Encodable>(_ value: T) {
-    FileHandle.standardOutput.write(Wire.line(value))
+    guard let line = try? Wire.line(value) else { fail("Could not write the answer as JSON.") }
+    FileHandle.standardOutput.write(line)
+}
+
+/// Writes straight to standard output, unbuffered, so a line is there before the command waits on input.
+func say(_ text: String) {
+    FileHandle.standardOutput.write(Data(text.utf8))
+}
+
+/// One line of standard input. At a terminal the typing is not echoed, so a key or code never shows on screen or
+/// in the scrollback; piped input is read as it comes.
+func readSecretLine(prompt: String) -> String? {
+    guard isatty(STDIN_FILENO) == 1 else { return readLine(strippingNewline: true) }
+    FileHandle.standardError.write(Data(prompt.utf8))
+    _ = Terminal.hideEcho()
+    defer {
+        Terminal.restore()
+        FileHandle.standardError.write(Data("\n".utf8))
+    }
+    return readLine(strippingNewline: true)
+}
+
+/// Reads the sign-in code on a thread of its own, so the command keeps reading the daemon's events meanwhile and
+/// ends as soon as the sign-in does. Nothing is sent for an empty line or the end of input: the sign-in may still
+/// finish in the browser.
+func readCodeInBackground(_ got: @escaping @Sendable (String) -> Void) {
+    let thread = Thread {
+        if let code = readSecretLine(prompt: "Paste the code the page shows: "), !code.isEmpty { got(code) }
+    }
+    thread.name = "agent-link code"
+    thread.start()
 }
 
 struct Accounts: AsyncParsableCommand {
@@ -66,7 +124,9 @@ struct Connect: AsyncParsableCommand {
             switch provider {
             case "api":
                 guard let baseURL else { fail("connect api needs --base-url.") }
-                guard let key = readLine(strippingNewline: true), !key.isEmpty else { fail("Give the key on standard input.") }
+                guard let key = readSecretLine(prompt: "Key for \(name): "), !key.isEmpty else {
+                    fail("Give the key on standard input.")
+                }
                 _ = try await c.collect(Request(id: c.nextID(), call: .connect, account: name, provider: "api",
                                                 baseURL: baseURL, key: key))
                 print("Saved \(name).")
@@ -75,7 +135,7 @@ struct Connect: AsyncParsableCommand {
                     switch e.event {
                     case .openURL:
                         guard let url = e.url else { continue }
-                        print("Sign in to the Claude account for \(name) at:\n\(url)")
+                        say("Sign in to the Claude account for \(name) at:\n\(url)\n")
                         if !noOpen, URL(string: url)?.scheme == "https" {
                             let open = Process()
                             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -83,11 +143,22 @@ struct Connect: AsyncParsableCommand {
                             try? open.run()
                         }
                     case .pasteCode:
-                        FileHandle.standardOutput.write(Data("Paste the code the page shows: ".utf8))
-                        let code = readLine(strippingNewline: true) ?? ""
-                        _ = try await c.collect(Request(id: c.nextID(), call: .connect, account: name, provider: "claude", code: code))
+                        let name = self.name
+                        readCodeInBackground { code in
+                            Task {
+                                do {
+                                    _ = try await c.collect(Request(id: c.nextID(), call: .connect, account: name,
+                                                                    provider: "claude", code: code))
+                                } catch let e as AgentLinkError {
+                                    fail(e.message)
+                                }
+                            }
+                        }
                     case .done:
-                        print("Signed in \(name).")
+                        // The code reader may still be waiting on standard input; the sign-in is over.
+                        Terminal.restore()
+                        say("Signed in \(name).\n")
+                        Foundation.exit(0)
                     default:
                         break
                     }

@@ -4,8 +4,8 @@ import Subprocess
 import System
 
 /// What every call does. The socket server hands each request line here with the connection it came on; the
-/// events go back through `emit`. Sessions belong to the connection that opened them and are closed with it, so a
-/// client that goes away never leaves a warm Claude Code behind.
+/// events go back through `emit`. Sessions and sign-ins belong to the connection that started them: only it can
+/// drive them, and they end when it goes, so a client that goes away never leaves a warm Claude Code behind.
 public final class Daemon: @unchecked Sendable {
     public typealias FindClaude = @Sendable () async -> (claude: String, path: String?)?
 
@@ -18,8 +18,29 @@ public final class Daemon: @unchecked Sendable {
     let interruptGrace: Duration
     let inherited: [String: String]
 
-    private let sessions = Guarded<[String: (session: AgentSession, owner: Int)]>([:])
-    private let logins = Guarded<[String: ClaudeLogin]>([:])
+    private struct Entry {
+        let session: AgentSession
+        let owner: Int
+    }
+
+    /// A sign-in by its account name: the connection that started it, and its process once started.
+    private struct LoginEntry {
+        let owner: Int
+        var login: ClaudeLogin?
+    }
+
+    private struct State {
+        var sessions: [String: Entry] = [:]
+        var logins: [String: LoginEntry] = [:]
+        /// Connections that have gone: a session or sign-in that finishes starting for one of them is ended at once.
+        var closedOwners: Set<Int> = []
+        var shuttingDown = false
+
+        func gone(_ owner: Int) -> Bool { shuttingDown || closedOwners.contains(owner) }
+    }
+
+    private let state = Guarded(State())
+    private let gates = AccountGates()
 
     /// `claude` nil asks the login shell once where Claude Code is. `environment` is what Claude Code inherits
     /// before the adapter's own changes.
@@ -44,23 +65,27 @@ public final class Daemon: @unchecked Sendable {
     public func handle(_ r: Request, owner: Int, emit: @escaping Emit) async {
         switch r.call {
         case .accounts: await listAccounts(r, emit)
-        case .connect: await connect(r, emit)
+        case .connect: await connect(r, owner: owner, emit)
         case .remove: await remove(r, emit)
         case .usage:
-            let names = accounts.list().filter { $0.provider == Provider.claude }.map(\.name)
-            emit(Event(id: r.id, event: .usage, usage: usage.usage(for: names)))
-            emit(Event(id: r.id, event: .done))
+            do {
+                let names = try accounts.list().filter { $0.provider == Provider.claude }.map(\.name)
+                emit(Event(id: r.id, event: .usage, usage: usage.usage(for: names)))
+                emit(Event(id: r.id, event: .done))
+            } catch {
+                emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
+            }
         case .open:
             if let session = await open(r, owner: owner, emit: emit) {
                 emit(Event(id: r.id, event: .opened, sessionId: session.id))
                 emit(Event(id: r.id, event: .done, sessionId: session.id))
             }
         case .send:
-            guard let session = session(r, emit) else { return }
+            guard let session = session(r, owner: owner, emit) else { return }
             guard let text = r.text else { return emit(.error(r.id, .badRequest, "send needs text.")) }
             await session.send(text, requestID: r.id, emit: emit)
         case .steer:
-            guard let session = session(r, emit) else { return }
+            guard let session = session(r, owner: owner, emit) else { return }
             guard let text = r.text else { return emit(.error(r.id, .badRequest, "steer needs text.")) }
             if session.steer(text) {
                 emit(Event(id: r.id, event: .done, sessionId: session.id))
@@ -68,15 +93,19 @@ public final class Daemon: @unchecked Sendable {
                 emit(.error(r.id, .noTurn, "No turn is running in this session."))
             }
         case .stop:
-            guard let session = session(r, emit) else { return }
+            guard let session = session(r, owner: owner, emit) else { return }
             _ = session.stop()
             emit(Event(id: r.id, event: .done, sessionId: session.id))
         case .close:
-            guard let id = r.sessionId, let entry = sessions.with({ $0.removeValue(forKey: id) }) else {
-                return emit(.error(r.id, .unknownSession, "No session \(r.sessionId ?? "(none)")."))
+            let entry = state.with { s -> Entry? in
+                guard let id = r.sessionId, s.sessions[id]?.owner == owner else { return nil }
+                return s.sessions.removeValue(forKey: id)
+            }
+            guard let entry else {
+                return emit(.error(r.id, .unknownSession, "No session \(r.sessionId ?? "(none)") on this connection."))
             }
             entry.session.close()
-            emit(Event(id: r.id, event: .done, sessionId: id))
+            emit(Event(id: r.id, event: .done, sessionId: entry.session.id))
         case .run:
             guard let text = r.text else { return emit(.error(r.id, .badRequest, "run needs text.")) }
             guard let session = await open(r, owner: owner, emit: emit) else { return }
@@ -86,62 +115,95 @@ public final class Daemon: @unchecked Sendable {
             } onCancel: {
                 _ = session.stop()
             }
-            sessions.with { _ = $0.removeValue(forKey: session.id) }
+            state.with { _ = $0.sessions.removeValue(forKey: session.id) }
             session.close()
         }
     }
 
-    /// Closes every session the connection opened and cancels its pending logins' calls.
+    /// Closes every session the connection opened and cancels its sign-ins. A session or sign-in still starting
+    /// for it is ended as soon as it has started.
     public func closeAll(owner: Int) {
-        let mine = sessions.with { all -> [AgentSession] in
-            let ids = all.filter { $0.value.owner == owner }.map(\.key)
-            return ids.compactMap { all.removeValue(forKey: $0)?.session }
+        let (mine, logins) = state.with { s -> ([AgentSession], [ClaudeLogin]) in
+            s.closedOwners.insert(owner)
+            let ids = s.sessions.filter { $0.value.owner == owner }.map(\.key)
+            let sessions = ids.compactMap { s.sessions.removeValue(forKey: $0)?.session }
+            let logins = s.logins.values.filter { $0.owner == owner }.compactMap(\.login)
+            return (sessions, logins)
         }
         for s in mine { s.close() }
+        for l in logins { l.cancel() }
     }
 
-    /// Closes every session, for the daemon's own shutdown.
+    /// Closes every session and cancels every sign-in, for the daemon's own shutdown; nothing starts after it.
     public func closeEverything() {
-        let all = sessions.with { all -> [AgentSession] in defer { all = [:] }; return all.values.map(\.session) }
+        let (all, logins) = state.with { s -> ([AgentSession], [ClaudeLogin]) in
+            s.shuttingDown = true
+            defer { s.sessions = [:] }
+            return (s.sessions.values.map(\.session), s.logins.values.compactMap(\.login))
+        }
         for s in all { s.close() }
-        for l in logins.with({ Array($0.values) }) { l.cancel() }
+        for l in logins { l.cancel() }
     }
 
-    var openSessionCount: Int { sessions.with { $0.count } }
+    var openSessionCount: Int { state.with { $0.sessions.count } }
 
-    private func session(_ r: Request, _ emit: Emit) -> AgentSession? {
-        guard let id = r.sessionId, let s = sessions.with({ $0[id]?.session }) else {
-            emit(.error(r.id, .unknownSession, "No session \(r.sessionId ?? "(none)")."))
+    /// The session, if this connection opened it: another connection's session is unknown here.
+    private func session(_ r: Request, owner: Int, _ emit: Emit) -> AgentSession? {
+        let found = state.with { s -> AgentSession? in
+            guard let id = r.sessionId, let entry = s.sessions[id], entry.owner == owner else { return nil }
+            return entry.session
+        }
+        guard let found else {
+            emit(.error(r.id, .unknownSession, "No session \(r.sessionId ?? "(none)") on this connection."))
             return nil
         }
-        return s
+        return found
     }
+
+    /// Runs `body` holding the account's gate.
+    private func withGate<T>(_ name: String, _ body: () async -> T) async -> T {
+        await gates.acquire(name)
+        let result = await body()
+        await gates.release(name)
+        return result
+    }
+
+    private func signInRunning(_ name: String) -> Bool { state.with { $0.logins[name] != nil } }
 
     // MARK: - Accounts
 
     func claudeStatus(_ account: Account) async -> ClaudeCodeStatus {
         let found = await findClaude()
         return await ClaudeCode.status(claude: found?.claude, configDir: accounts.configDir(for: account),
-                                       path: found?.path, run: run)
+                                       path: found?.path, inherited: inherited, run: run)
     }
 
     private func listAccounts(_ r: Request, _ emit: Emit) async {
+        let all: [Account]
+        do { all = try accounts.list() } catch {
+            return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
+        }
         var out: [AccountInfo] = []
-        for a in accounts.list() {
+        for a in all {
             if a.provider == Provider.claude {
                 let s = await claudeStatus(a)
                 out.append(AccountInfo(name: a.name, provider: a.provider, status: s.rawValue, setup: s.setupLine))
             } else {
-                let has = keys.read(a.name) != nil
-                out.append(AccountInfo(name: a.name, provider: a.provider, status: has ? "ready" : "no_key",
-                                       setup: has ? nil : "Add the key with agent-link connect api", baseURL: a.baseURL))
+                do {
+                    let has = try keys.read(a.name) != nil
+                    out.append(AccountInfo(name: a.name, provider: a.provider, status: has ? "ready" : "no_key",
+                                           setup: has ? nil : "Add the key with agent-link connect api", baseURL: a.baseURL))
+                } catch {
+                    out.append(AccountInfo(name: a.name, provider: a.provider, status: "keychain_error",
+                                           setup: "Unlock the login Keychain (\(error))", baseURL: a.baseURL))
+                }
             }
         }
         emit(Event(id: r.id, event: .accounts, accounts: out))
         emit(Event(id: r.id, event: .done))
     }
 
-    private func connect(_ r: Request, _ emit: @escaping Emit) async {
+    private func connect(_ r: Request, owner: Int, _ emit: @escaping Emit) async {
         guard let name = r.account, AccountStore.validName(name) else {
             return emit(.error(r.id, .badRequest, "connect needs an account name of lowercase letters, digits and hyphens."))
         }
@@ -151,42 +213,86 @@ public final class Daemon: @unchecked Sendable {
         switch r.provider ?? Provider.claude {
         case Provider.claude:
             if let code = r.code {
-                guard let login = logins.with({ $0[name] }) else {
-                    return emit(.error(r.id, .badRequest, "No sign-in is waiting for \(name)."))
+                // Only the connection that started the sign-in may finish it.
+                let login = state.with { s -> ClaudeLogin? in
+                    guard let entry = s.logins[name], entry.owner == owner else { return nil }
+                    return entry.login
+                }
+                guard let login else {
+                    return emit(.error(r.id, .badRequest, "No sign-in for \(name) is waiting on this connection."))
                 }
                 login.paste(code)
                 return emit(Event(id: r.id, event: .done))
             }
-            await connectClaude(name, r, emit)
-        case Provider.api:
-            guard accounts.find(name)?.provider != Provider.claude else {
-                return emit(.error(r.id, .refused, "\(name) is a Claude account."))
+            // The gate is taken before anything is made or started, and held until the sign-in is over.
+            guard await gates.tryAcquire(name) else {
+                return emit(.error(r.id, .busy, "\(name) is being signed in, connected or removed already."))
             }
+            await connectClaude(name, owner: owner, r, emit)
+            await gates.release(name)
+        case Provider.api:
             guard let base = r.baseURL, let url = URL(string: base), url.scheme == "https" || url.scheme == "http" else {
                 return emit(.error(r.id, .badRequest, "connect api needs baseURL."))
             }
             guard let key = r.key, !key.isEmpty else { return emit(.error(r.id, .badRequest, "connect api needs key.")) }
-            guard keys.save(key, account: name) else {
-                return emit(.error(r.id, .failed, "The login Keychain did not take the key."))
+            guard !signInRunning(name) else {
+                return emit(.error(r.id, .busy, "A sign-in for \(name) is running."))
             }
-            do {
-                try accounts.add(Account(name: name, provider: Provider.api, baseURL: base))
-                emit(Event(id: r.id, event: .done))
-            } catch {
-                emit(.error(r.id, .failed, "Could not save the account: \(error)"))
-            }
+            await withGate(name) { connectAPI(name, base: base, key: key, r, emit) }
         default:
             emit(.error(r.id, .badRequest, "provider is claude or api."))
         }
     }
 
-    private func connectClaude(_ name: String, _ r: Request, _ emit: @escaping Emit) async {
-        if let existing = accounts.find(name), existing.provider != Provider.claude {
-            return emit(.error(r.id, .refused, "\(name) is an API account."))
+    /// Saves the key, then the account; if the account cannot be saved the old key is put back, so the account
+    /// never pairs one server's address with another server's key.
+    private func connectAPI(_ name: String, base: String, key: String, _ r: Request, _ emit: Emit) {
+        let oldKey: String?
+        do {
+            if try accounts.find(name)?.provider == Provider.claude {
+                return emit(.error(r.id, .refused, "\(name) is a Claude account."))
+            }
+            oldKey = try keys.read(name)
+        } catch {
+            return emit(.error(r.id, .failed, "Could not read \(name) as it stands: \(error)"))
+        }
+        do { try keys.save(key, account: name) } catch {
+            return emit(.error(r.id, .failed, "The login Keychain did not take the key: \(error)"))
+        }
+        do {
+            try accounts.add(Account(name: name, provider: Provider.api, baseURL: base))
+            emit(Event(id: r.id, event: .done))
+        } catch {
+            let restored: Bool
+            if let oldKey { restored = (try? keys.save(oldKey, account: name)) != nil }
+            else { restored = (try? keys.delete(name)) != nil }
+            emit(.error(r.id, .failed, "Could not save the account: \(error)."
+                        + (restored ? " The key is as it was." : " The new key stays in the login Keychain.")))
+        }
+    }
+
+    /// Called holding the account's gate.
+    private func connectClaude(_ name: String, owner: Int, _ r: Request, _ emit: @escaping Emit) async {
+        let known: Bool
+        do {
+            let existing = try accounts.find(name)
+            if let existing, existing.provider != Provider.claude {
+                return emit(.error(r.id, .refused, "\(name) is an API account."))
+            }
+            known = existing != nil
+        } catch {
+            return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
         }
         guard let found = await findClaude() else { return emit(.error(r.id, .notReady, "Install Claude Code")) }
+        // Reserved for this connection before the folder is made or the process started.
+        let reserved = state.with { s -> Bool in
+            guard !s.gone(owner) else { return false }
+            s.logins[name] = LoginEntry(owner: owner, login: nil)
+            return true
+        }
+        guard reserved else { return emit(.error(r.id, .failed, "The connection closed before the sign-in started.")) }
+        defer { state.with { _ = $0.logins.removeValue(forKey: name) } }
         let folder = accounts.claudeFolder(name)
-        let known = accounts.find(name) != nil
         do { try Folders.makePrivate(folder) } catch {
             return emit(.error(r.id, .failed, "Could not make the account's folder: \(error)"))
         }
@@ -194,16 +300,13 @@ public final class Daemon: @unchecked Sendable {
         // The client opens the address; the daemon, a background agent, never opens a browser itself.
         env["BROWSER"] = "/usr/bin/true"
         let login = ClaudeLogin(claude: found.claude, environment: env, folder: folder)
-        let raced = logins.with { all -> Bool in
-            if all[name] != nil { return true }
-            all[name] = login
-            return false
+        // A connection that went while the process started ends the sign-in now.
+        let kept = state.with { s -> Bool in
+            guard !s.gone(owner) else { return false }
+            s.logins[name]?.login = login
+            return true
         }
-        if raced {
-            login.cancel()
-            return emit(.error(r.id, .busy, "A sign-in for \(name) is already running."))
-        }
-        defer { logins.with { _ = $0.removeValue(forKey: name) } }
+        if !kept { login.cancel() }
         var status: Int32?? = .none
         await withTaskCancellationHandler {
             for await step in login.steps {
@@ -216,20 +319,22 @@ public final class Daemon: @unchecked Sendable {
         } onCancel: {
             login.cancel()
         }
-        let signedIn: Bool
+        var signedIn = false
         if case .some(.some(0)) = status {
-            let account = Account(name: name, provider: Provider.claude)
-            signedIn = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path, run: run) == .ready
-            if signedIn { try? accounts.add(account) }
-        } else {
-            signedIn = false
+            signedIn = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
+                                               inherited: inherited, run: run) == .ready
         }
-        if signedIn {
-            emit(Event(id: r.id, event: .done))
-        } else {
+        guard signedIn else {
             // A sign-in that did not finish leaves nothing behind for an account that was not there before.
             if !known { try? FileManager.default.removeItem(at: folder) }
-            emit(.error(r.id, .failed, "The sign-in for \(name) did not finish."))
+            return emit(.error(r.id, .failed, "The sign-in for \(name) did not finish."))
+        }
+        do {
+            try accounts.add(Account(name: name, provider: Provider.claude))
+            emit(Event(id: r.id, event: .done))
+        } catch {
+            emit(.error(r.id, .failed, "\(name) signed in, but the accounts file could not be saved: \(error). "
+                        + "Connect it again to keep it, or remove it."))
         }
     }
 
@@ -238,10 +343,25 @@ public final class Daemon: @unchecked Sendable {
         guard name != Account.defaultName else {
             return emit(.error(r.id, .refused, "default is Claude Code's own sign-in; agent-link never signs it out."))
         }
-        guard let account = accounts.find(name) else { return emit(.error(r.id, .unknownAccount, "No account \(name).")) }
-        let open = sessions.with { all -> [AgentSession] in
-            let ids = all.filter { $0.value.session.account == name }.map(\.key)
-            return ids.compactMap { all.removeValue(forKey: $0)?.session }
+        guard !signInRunning(name) else { return emit(.error(r.id, .busy, "A sign-in for \(name) is running.")) }
+        await withGate(name) { await removeHolding(name, r, emit) }
+    }
+
+    /// The account's record goes only once everything it kept is gone, so a removal that stopped part way can be
+    /// tried again.
+    private func removeHolding(_ name: String, _ r: Request, _ emit: Emit) async {
+        let account: Account
+        do {
+            guard let found = try accounts.find(name) else {
+                return emit(.error(r.id, .unknownAccount, "No account \(name)."))
+            }
+            account = found
+        } catch {
+            return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
+        }
+        let open = state.with { s -> [AgentSession] in
+            let ids = s.sessions.filter { $0.value.session.account == name }.map(\.key)
+            return ids.compactMap { s.sessions.removeValue(forKey: $0)?.session }
         }
         for s in open { s.close() }
         if account.provider == Provider.claude {
@@ -250,20 +370,34 @@ public final class Daemon: @unchecked Sendable {
             guard let folder = accounts.configDir(for: account), AccountStore.validName(name) else {
                 return emit(.error(r.id, .refused, "\(name) has no folder of its own."))
             }
-            if let found = await findClaude() {
+            if FileManager.default.fileExists(atPath: folder.path) {
+                guard let found = await findClaude() else {
+                    return emit(.error(r.id, .notReady, "Install Claude Code to sign \(name) out; the account is kept."))
+                }
                 let env = ClaudeCode.environment(from: inherited, path: found.path, configDir: folder)
-                _ = await run(found.claude, ["auth", "logout"], env)
+                let logout = await run(found.claude, ["auth", "logout"], env)
+                if logout?.status != 0 {
+                    let after = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
+                                                        inherited: inherited, run: run)
+                    guard after == .signedOut else {
+                        return emit(.error(r.id, .failed, "claude auth logout did not sign \(name) out; the account is kept."))
+                    }
+                }
+                do { try FileManager.default.removeItem(at: folder) } catch {
+                    return emit(.error(r.id, .failed, "\(name) is signed out, but its folder stays: \(error)"))
+                }
             }
-            try? FileManager.default.removeItem(at: folder)
             usage.forget(name)
         } else {
-            keys.delete(name)
+            do { try keys.delete(name) } catch {
+                return emit(.error(r.id, .failed, "Could not delete \(name)'s key; the account is kept: \(error)"))
+            }
         }
         do {
             try accounts.remove(name)
             emit(Event(id: r.id, event: .done))
         } catch {
-            emit(.error(r.id, .failed, "Could not save the accounts: \(error)"))
+            emit(.error(r.id, .failed, "Could not save the accounts file: \(error)"))
         }
     }
 
@@ -271,18 +405,33 @@ public final class Daemon: @unchecked Sendable {
 
     private func open(_ r: Request, owner: Int, emit: Emit) async -> AgentSession? {
         let name = r.account ?? Account.defaultName
-        guard let account = accounts.find(name) else {
-            emit(.error(r.id, .unknownAccount, "No account \(name)."))
-            return nil
-        }
         guard let model = r.model, !model.isEmpty else {
             emit(.error(r.id, .badRequest, "\(r.call.rawValue) needs model."))
+            return nil
+        }
+        guard !signInRunning(name) else {
+            emit(.error(r.id, .busy, "A sign-in for \(name) is running."))
+            return nil
+        }
+        // Held from reading the account to registering the session, so a removal either ends this session or
+        // finds the account gone.
+        return await withGate(name) { await openHolding(name, model: model, r, owner: owner, emit: emit) }
+    }
+
+    private func openHolding(_ name: String, model: String, _ r: Request, owner: Int, emit: Emit) async -> AgentSession? {
+        let found: Account?
+        do { found = try accounts.find(name) } catch {
+            emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
+            return nil
+        }
+        guard let account = found else {
+            emit(.error(r.id, .unknownAccount, "No account \(name)."))
             return nil
         }
         let id = UUID().uuidString.lowercased()
         let session: AgentSession
         if account.provider == Provider.claude {
-            guard let found = await findClaude() else {
+            guard let claude = await findClaude() else {
                 emit(.error(r.id, .notReady, ClaudeCodeStatus.notFound.setupLine!))
                 return nil
             }
@@ -308,25 +457,42 @@ public final class Daemon: @unchecked Sendable {
             let configDir = accounts.configDir(for: account)
             let args = ClaudeCode.arguments(model: model, systemPrompt: r.system ?? "", mcpServers: r.mcpServers,
                                             allowedTools: r.allowedTools, effort: r.effort)
-            let env = ClaudeCode.environment(from: inherited, path: found.path, configDir: configDir)
+            let env = ClaudeCode.environment(from: inherited, path: claude.path, configDir: configDir)
             let run = self.run
-            session = ClaudeSession(id: id, account: name, claude: found.claude, arguments: args, environment: env,
+            let inherited = self.inherited
+            session = ClaudeSession(id: id, account: name, claude: claude.claude, arguments: args, environment: env,
                                     folder: folder, ownsFolder: owns, usage: usage, interruptGrace: interruptGrace) {
-                await ClaudeCode.status(claude: found.claude, configDir: configDir, path: found.path, run: run)
+                await ClaudeCode.status(claude: claude.claude, configDir: configDir, path: claude.path,
+                                        inherited: inherited, run: run)
             }
         } else {
             guard let base = account.baseURL.flatMap(URL.init(string:)) else {
                 emit(.error(r.id, .failed, "\(name) has no base URL."))
                 return nil
             }
-            guard let key = keys.read(name) else {
+            let key: String?
+            do { key = try keys.read(name) } catch {
+                emit(.error(r.id, .failed, "Could not read \(name)'s key: \(error)"))
+                return nil
+            }
+            guard let key else {
                 emit(.error(r.id, .noKey, "No key for \(name) in the login Keychain."))
                 return nil
             }
             session = APISession(id: id, account: name, client: OpenAIStyleClient(baseURL: base, model: model, token: key),
                                  system: r.system)
         }
-        sessions.with { $0[id] = (session, owner) }
+        // A connection that went while the session started gets no session; its process ends here.
+        let kept = state.with { s -> Bool in
+            guard !s.gone(owner) else { return false }
+            s.sessions[id] = Entry(session: session, owner: owner)
+            return true
+        }
+        guard kept else {
+            session.close()
+            emit(.error(r.id, .failed, "The connection closed while the session opened."))
+            return nil
+        }
         return session
     }
 }

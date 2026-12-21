@@ -3,9 +3,9 @@ import Foundation
 import Subprocess
 import System
 
-// The login-shell lookup, the status
-// check, the launch arguments, the environment and the stream reader, for
-// whatever MCP servers an app names, and one folder per extra account.
+// Why no library: the Swift wrappers of Claude Code either start it afresh for every question or keep it running
+// with one maintainer, and Anthropic's Agent SDK has no Swift version. The process layer is Apple's swift-subprocess;
+// what is custom is the launch flags and reading the stream's lines.
 
 /// Whether Claude Code can answer for an account.
 public enum ClaudeCodeStatus: String, Equatable, Sendable, CaseIterable {
@@ -24,7 +24,8 @@ public enum ClaudeCodeStatus: String, Equatable, Sendable, CaseIterable {
 
 /// Claude Code as installed on this Mac.
 public enum ClaudeCode {
-    /// The version this adapter was checked against; an older one is "too old".
+    /// The oldest version whose stream-json, interrupt and rate_limit_event this adapter was checked against;
+    /// an older one is "too old".
     public static let minimumVersion = [2, 1, 322]
 
     /// Runs a program with an environment and gives its exit status and what it printed; nil when it could not
@@ -46,8 +47,11 @@ public enum ClaudeCode {
     /// Not found with no `claude`; too old below `minimumVersion`; signed out when `claude auth status` says so
     /// or fails; else ready. Sends no message, so it costs nothing on the plan. `configDir` nil is the default
     /// account (Claude Code's own sign-in). Reads only the status's loggedIn field, never a token.
-    public static func status(claude: String?, configDir: URL?, path: String? = nil, run: Run = run) async -> ClaudeCodeStatus {
-        let env = environment(from: ProcessInfo.processInfo.environment, path: path, configDir: configDir)
+    /// `inherited` is the environment before the adapter's own changes, the same one turns and sign-ins start from.
+    public static func status(claude: String?, configDir: URL?, path: String? = nil,
+                              inherited: [String: String] = ProcessInfo.processInfo.environment,
+                              run: Run = run) async -> ClaudeCodeStatus {
+        let env = environment(from: inherited, path: path, configDir: configDir)
         guard let claude, let version = await run(claude, ["--version"], env), version.status == 0 else { return .notFound }
         if isBelowMinimum(version.output) { return .tooOld }
         guard let auth = await run(claude, ["auth", "status"], env), auth.status == 0 else { return .signedOut }
@@ -104,14 +108,21 @@ public enum ClaudeCode {
         return args
     }
 
-    /// The environment: no API key or auth token (the plan pays; Claude Code would bill a key it finds), no
-    /// thinking, no auto memory, the login shell's PATH when it was asked, and the account's folder. The default
-    /// account (`configDir` nil) runs with no CLAUDE_CONFIG_DIR at all, so it is Claude Code's own sign-in even
-    /// when the daemon was started from a shell that set one.
+    /// Variables that would make Claude Code use a credential, server or provider other than the account's own
+    /// sign-in: a key or token it would bill, another endpoint, or a cloud provider in place of the Claude plan.
+    public static let credentialOverrides = [
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "ANTHROPIC_UNIX_SOCKET",
+        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    ]
+
+    /// The environment of every Claude Code the daemon starts (turns, status, sign-in, sign-out): none of the
+    /// credential overrides, no thinking, no auto memory, the login shell's PATH when it was asked, and the
+    /// account's folder. The default account (`configDir` nil) runs with no CLAUDE_CONFIG_DIR at all, so it is
+    /// Claude Code's own sign-in even when the daemon was started from a shell that set one.
     public static func environment(from inherited: [String: String], path: String?, configDir: URL?) -> [String: String] {
         var env = inherited
-        env["ANTHROPIC_API_KEY"] = nil
-        env["ANTHROPIC_AUTH_TOKEN"] = nil
+        for name in credentialOverrides { env[name] = nil }
         env["MAX_THINKING_TOKENS"] = "0"
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         env["CLAUDE_CONFIG_DIR"] = configDir?.path
