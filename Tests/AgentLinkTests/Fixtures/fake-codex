@@ -225,6 +225,7 @@ for line in sys.stdin:
         if marked("stall-initialize"):
             continue
         if marked("slow-initialize"):
+            log("initialize-delayed")
             time.sleep(1)
         reply({"userAgent": "fake", "codexHome": home, "platformFamily": "unix", "platformOs": "macos"})
     elif method == "config/read":

@@ -577,9 +577,8 @@ public final class Daemon: @unchecked Sendable {
     }
 
     /// Marks the account to sign in again: Codex refused its sign-in and could not refresh it. `signInDate` is the
-    /// sign-in's date as the refused turn started; a sign-in saved since is not the one refused, and is not marked.
+    /// sign-in's date as the refused turn started, so a sign-in saved since, with a newer date, is not marked.
     private func markRefused(_ account: Account, signInDate date: Date?) {
-        guard signInDate(accounts.codexHome(for: account)) == date else { return }
         state.with { $0.refused[account.name] = Refused(signInDate: date) }
     }
 

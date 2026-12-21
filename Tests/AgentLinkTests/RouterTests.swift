@@ -259,7 +259,10 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
         let failed = await drain(h.client.send(id, "OVERLOAD"))
         #expect(failed.error?.code == "failed")
         #expect(!failed.events.contains { $0.event == .cutOff })
-        _ = await drain(h.client.send(id, "next"))
+        // The session is free once the error arrives, and still on codex.
+        let next = await drain(h.client.send(id, "next"))
+        #expect(next.error == nil)
+        #expect(text(next.events) == "Reply to: next.")
         #expect(h.codexLogged("request", method: "turn/start").last?["codex_home"] is NSNull)
     }
 
@@ -272,10 +275,8 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
         // work answers its handshake slowly, so the move takes a while.
         try "yes".write(to: codexFolder(h, "work").appendingPathComponent("slow-initialize"), atomically: true, encoding: .utf8)
         async let limited = drain(h.client.send(id, "LIMIT"))
-        let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline, !h.codexLogged("request", method: "initialize").contains(where: {
-            $0["codex_home"] as? String == codexFolder(h, "work").path
-        }) { try await Task.sleep(for: .milliseconds(20)) }
+        // The move has begun: work's Codex is answering its handshake.
+        #expect(await h.waitForCodex("initialize-delayed"))
         let overlapping = await drain(h.client.send(id, "overlap"))
         #expect(overlapping.error == AgentLinkError(code: "busy", message: "A turn is already running in this session."))
         let moved = await limited

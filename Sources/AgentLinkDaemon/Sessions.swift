@@ -440,6 +440,8 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         var limited = false
         var ended = false
         var done = false
+        /// The turn's error, which ends the request like done.
+        var error: Event?
     }
 
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
@@ -460,8 +462,9 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         let id = self.id
         let touched = self.touched
         let seen = Guarded(Seen())
-        // done is held until the turn's words are kept and any move is over; a limit's cut_off is held too, so it
-        // can name where the session moved.
+        // done, or the error that ends the request instead, is held until the turn's words are kept and any move
+        // is over, so the next send finds the session free; a limit's cut_off is held too, so it can name where
+        // the session moved.
         await inner.send(text, requestID: requestID) { event in
             var e = event
             if e.sessionId != nil { e.sessionId = id }
@@ -473,6 +476,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
                 case .cutOff where e.reason == "limit": s.limited = true; s.ended = true; return (false, first)
                 case .cutOff: s.ended = true
                 case .done: s.ended = true; s.done = true; return (false, first)
+                case .error: s.error = e; return (false, first)
                 default: break
                 }
                 return (true, first)
@@ -509,6 +513,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         }
         if result.limited { emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "limit", movedTo: movedTo)) }
         if result.done { emit(Event(id: requestID, event: .done, sessionId: id)) }
+        if let error = result.error { emit(error) }
     }
 
     /// The words are kept with the turn before they are sent, so a turn that ends while the steer is answered
