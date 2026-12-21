@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude`, for agent-link's tests: it spends no Claude call and holds no sign-in.
+Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
+
+  --version              prints 2.1.322 (Claude Code)
+  auth status            loggedIn is true for the default account (no CLAUDE_CONFIG_DIR) and, for an extra
+                         account, when its folder holds signed-in
+  auth login             prints the sign-in address and the code prompt as Claude Code 2.1.322 does, reads a code;
+                         the code good writes signed-in into CLAUDE_CONFIG_DIR and exits 0, any other exits 1
+  auth logout            removes signed-in from CLAUDE_CONFIG_DIR
+  -p ... stream-json     answers each user line with a small stream. Words in the line steer it:
+                         REPLAY:FILE writes FILE's recorded lines; SLOW sends one delta then waits for an interrupt
+                         (IGNORE also ignores the interrupt); LIMIT ends on a rejected rate limit and an error result;
+                         BROKEN ends on another error result; DIE exits with no result."""
+import json, os, signal, sys, threading, time
+
+log_path = os.environ.get("FAKE_CLAUDE_LOG")
+config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+
+def log(event, **more):
+    if not log_path:
+        return
+    with open(log_path, "a") as f:
+        f.write(json.dumps({"event": event, "pid": os.getpid(), "config_dir": config_dir, **more}) + "\n")
+
+lock = threading.Lock()
+def out(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def delta(text):
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "text_delta", "text": text}}})
+
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    print("2.1.322 (Claude Code)")
+    sys.exit(0)
+if args[:1] == ["auth"]:
+    marker = os.path.join(config_dir, "signed-in") if config_dir else None
+    log("auth", argv=args)
+    if args[1:2] == ["status"]:
+        print(json.dumps({"loggedIn": marker is None or os.path.exists(marker)}))
+        sys.exit(0)
+    if args[1:2] == ["login"]:
+        print("Opening browser to sign in…")
+        print("If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=test")
+        sys.stdout.write("Paste code here if prompted > ")
+        sys.stdout.flush()
+        code = sys.stdin.readline().strip()
+        log("code", code=code)
+        if code == "good" and marker:
+            open(marker, "w").write("yes")
+            print("Login successful.")
+            sys.exit(0)
+        print("Login failed.")
+        sys.exit(1)
+    if args[1:2] == ["logout"]:
+        if marker and os.path.exists(marker):
+            os.remove(marker)
+        sys.exit(0)
+    sys.exit(2)
+
+log("launch", argv=args, cwd=os.getcwd(), has_api_key="ANTHROPIC_API_KEY" in os.environ,
+    has_auth_token="ANTHROPIC_AUTH_TOKEN" in os.environ,
+    auto_memory_off=os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+    max_thinking=os.environ.get("MAX_THINKING_TOKENS"))
+
+def stopped(signum, frame):
+    log("ended", signal=signum)
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, stopped)
+interrupted = threading.Event()
+messages = []
+arrived = threading.Condition()
+
+def reader():
+    for line in sys.stdin:
+        o = json.loads(line)
+        if o.get("type") == "control_request" and o["request"]["subtype"] == "interrupt":
+            log("interrupt")
+            out({"type": "control_response", "response": {"subtype": "success", "request_id": o["request_id"]}})
+            interrupted.set()
+            continue
+        with arrived:
+            messages.append(o["message"]["content"])
+            arrived.notify()
+    with arrived:
+        messages.append(None)
+        arrived.notify()
+
+threading.Thread(target=reader, daemon=True).start()
+while True:
+    with arrived:
+        while not messages:
+            arrived.wait()
+        text = messages.pop(0)
+    if text is None:
+        break
+    interrupted.clear()
+    log("input", content=text)
+    out({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []})
+    newest = text.splitlines()[-1]
+    if newest.startswith("REPLAY:"):
+        with open(newest[7:]) as f:
+            for line in f:
+                sys.stdout.write(line)
+        sys.stdout.flush()
+        continue
+    delta("Reply to: ")
+    if "SLOW" in newest:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if interrupted.is_set() and "IGNORE" not in newest:
+                break
+            time.sleep(0.02)
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "interrupted"})
+        continue
+    if "DIE" in newest:
+        log("died")
+        os._exit(1)
+    delta(newest + ".")
+    if "LIMIT" in newest:
+        out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                                             "utilization": 1.0, "resetsAt": 1796261400}})
+        out({"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your limit"})
+    elif "BROKEN" in newest:
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "broken"})
+    else:
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "Reply to: " + text})
+log("ended")

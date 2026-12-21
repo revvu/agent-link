@@ -1,0 +1,179 @@
+import AgentLink
+import Foundation
+import Testing
+
+// The Claude adapter through the whole path an app uses: AgentLinkClient, the socket, agentlinkd, a stand-in
+// claude. Intent: the session calls (open, send, steer, stop, close, run; sessions warm between turns;
+// default account is the existing sign-in with no CLAUDE_CONFIG_DIR; CLAUDE_CODE_DISABLE_AUTO_MEMORY=1; usage only
+// from rate_limit_event).
+@Suite(.serialized) struct ClaudeSessionTests {
+    @Test func runOnTheDefaultAccountUsesClaudeCodesOwnSignInAndNoKey() async throws {
+        let h = try Harness()
+        let (events, error) = await drain(h.client.run(model: "claude-haiku-5-5", text: "hello"))
+        #expect(error == nil)
+        #expect(events.first?.event == .opened)
+        #expect(text(events) == "Reply to: hello.")
+        #expect(events.last?.event == .done)
+        let launch = try #require(h.logged("launch").first)
+        #expect(launch["config_dir"] is NSNull)
+        #expect(launch["has_api_key"] as? Bool == false)
+        #expect(launch["has_auth_token"] as? Bool == false)
+        #expect(launch["auto_memory_off"] as? String == "1")
+        // run closes its session: its claude is stopped and its folder removed.
+        #expect(await h.waitFor("ended"))
+        let cwd = try #require(launch["cwd"] as? String)
+        #expect(!FileManager.default.fileExists(atPath: cwd))
+    }
+
+    @Test func openLaunchesWithTheAppsModelPromptMCPServersAndAllowedTools() async throws {
+        let h = try Harness()
+        let servers: [String: JSONValue] = ["app": .object(["command": .string("/bin/app-tools"),
+                                                              "args": .array([.string("app.json")])])]
+        let id = try await h.client.open(model: "claude-opus-5-5", system: "Be brief.", mcpServers: servers,
+                                         allowedTools: ["mcp__app__run_app"], effort: "low")
+        #expect(await h.waitFor("launch"))
+        let argv = try #require(h.logged("launch").first?["argv"] as? [String])
+        func after(_ flag: String) -> String? { argv.firstIndex(of: flag).map { argv[$0 + 1] } }
+        #expect(after("--model") == "claude-opus-5-5")
+        #expect(after("--system-prompt") == "Be brief.")
+        #expect(after("--effort") == "low")
+        #expect(after("--tools") == "")
+        #expect(after("--allowedTools") == "mcp__app__run_app")
+        #expect(after("--mcp-config") == #"{"mcpServers":{"app":{"args":["app.json"],"command":"/bin/app-tools"}}}"#)
+        #expect(argv.contains("--strict-mcp-config"))
+        #expect(argv.contains("--no-session-persistence"))
+        try await h.client.close(id)
+    }
+
+    @Test func aSessionStaysWarmAcrossTurns() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        // Started at open, before anything is sent.
+        #expect(await h.waitFor("launch"))
+        let first = await drain(h.client.send(id, "one"))
+        let second = await drain(h.client.send(id, "two"))
+        #expect(text(first.events) == "Reply to: one.")
+        #expect(text(second.events) == "Reply to: two.")
+        #expect(h.logged("launch").count == 1)
+        let pids = Set(h.logged("input").compactMap { $0["pid"] as? Int })
+        #expect(pids.count == 1)
+        try await h.client.close(id)
+        #expect(await h.waitFor("ended"))
+    }
+
+    @Test func stopCutsTheTurnOffAndTheSameProcessAnswersNext() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let turn = Task { await drain(h.client.send(id, "SLOW")) }
+        #expect(await h.waitFor("input"))
+        try await h.client.stop(id)
+        let stopped = await turn.value
+        #expect(stopped.error == nil)
+        #expect(stopped.events.suffix(2).map(\.event) == [.cutOff, .done])
+        #expect(stopped.events.first { $0.event == .cutOff }?.reason == "stopped")
+        #expect(h.logged("interrupt").count == 1)
+        let next = await drain(h.client.send(id, "after"))
+        #expect(text(next.events) == "Reply to: after.")
+        #expect(h.logged("launch").count == 1)
+    }
+
+    @Test func aStopTheProcessIgnoresReplacesItAfterTheGrace() async throws {
+        let h = try Harness(interruptGrace: .milliseconds(300))
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let turn = Task { await drain(h.client.send(id, "SLOW IGNORE")) }
+        #expect(await h.waitFor("input"))
+        try await h.client.stop(id)
+        let stopped = await turn.value
+        #expect(stopped.events.first { $0.event == .cutOff }?.reason == "stopped")
+        #expect(stopped.events.last?.event == .done)
+        let next = await drain(h.client.send(id, "after"))
+        #expect(text(next.events) == "Reply to: after.")
+        #expect(h.logged("launch").count == 2)
+    }
+
+    @Test func steerRedirectsTheRunningTurnInTheSameSend() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let turn = Task { await drain(h.client.send(id, "SLOW")) }
+        #expect(await h.waitFor("input"))
+        try await h.client.steer(id, "turn left")
+        let steered = await turn.value
+        #expect(steered.error == nil)
+        #expect(text(steered.events) == "Reply to: Reply to: turn left.")
+        #expect(!steered.events.contains { $0.event == .cutOff })
+        #expect(steered.events.last?.event == .done)
+        #expect(h.logged("input").compactMap { $0["content"] as? String } == ["SLOW", "turn left"])
+        #expect(h.logged("launch").count == 1)
+    }
+
+    @Test func steerWithNoTurnRunningIsRefused() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        await #expect(throws: AgentLinkError(code: "no_turn", message: "No turn is running in this session.")) {
+            try await h.client.steer(id, "anything")
+        }
+    }
+
+    @Test func aClaudeThatDiesMidTurnIsCutOffAndReplacedOnTheNextSend() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let died = await drain(h.client.send(id, "DIE"))
+        #expect(died.events.first { $0.event == .cutOff }?.reason == "exited")
+        #expect(died.events.last?.event == .done)
+        let next = await drain(h.client.send(id, "again"))
+        #expect(text(next.events) == "Reply to: again.")
+        #expect(h.logged("launch").count == 2)
+    }
+
+    @Test func aRejectedRateLimitCutsTheReplyOffAsLimit() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let limited = await drain(h.client.send(id, "LIMIT"))
+        #expect(limited.events.first { $0.event == .cutOff }?.reason == "limit")
+        #expect(limited.events.last?.event == .done)
+    }
+
+    @Test func anErrorResultFromAReadyClaudeIsAFailedError() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let broken = await drain(h.client.send(id, "BROKEN"))
+        #expect(broken.error == AgentLinkError(code: "failed", message: "broken"))
+    }
+
+    // A recorded Claude Code turn (Haiku 5.5 calling an app's tool, then answering), replayed whole.
+    @Test func aRecordedTurnYieldsItsToolCallItsTextAndItsUsage() async throws {
+        let h = try Harness()
+        #expect(try await h.client.usage() == [Usage(account: "default", provider: "claude")])
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        let replay = fixtures.appendingPathComponent("claude-haiku-tool-turn.jsonl").path
+        let turn = await drain(h.client.send(id, "REPLAY:" + replay))
+        #expect(turn.error == nil)
+        let call = try #require(turn.events.first { $0.event == .toolCall })
+        #expect(call.name == "mcp__app__run_app")
+        #expect(call.input == .object(["args": .array([.string("+%A")])]))
+        #expect(text(turn.events) == "It's Wednesday, December 2nd. Hope your week is off to a good start!")
+        // The fixture's rate_limit_event: five_hour utilization 0.75 resetting at 1796261400, seven_day 0.59 at 1796317200.
+        let reported = try #require(turn.events.first { $0.event == .usage }?.usage?.first)
+        #expect(reported.fiveHour == Window(usedPercent: 75, resetsAt: 1796261400))
+        #expect(reported.sevenDay == Window(usedPercent: 59, resetsAt: 1796317200))
+        #expect(reported.status == "allowed")
+        let after = try #require(try await h.client.usage().first)
+        #expect(after.fiveHour == reported.fiveHour)
+        #expect(after.sevenDay == reported.sevenDay)
+    }
+
+    @Test func closingTheConnectionClosesItsSessions() async throws {
+        let h = try Harness()
+        let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        _ = try await other.open(model: "claude-haiku-5-5")
+        #expect(await h.waitFor("launch"))
+        other.close()
+        #expect(await h.waitFor("ended"))
+    }
+
+    @Test func sendToAnUnknownSessionIsRefused() async throws {
+        let h = try Harness()
+        let r = await drain(h.client.send("nope", "hi"))
+        #expect(r.error?.code == "unknown_session")
+    }
+}

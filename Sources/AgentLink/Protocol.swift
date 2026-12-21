@@ -1,0 +1,240 @@
+import Foundation
+
+// The wire format, one home for both sides: docs/protocol.md describes it in words, these types are what the daemon
+// and every Swift client encode. One JSON object per line, each way; a request carries an id, and every event that
+// answers it carries the same id, so one connection can run several calls at once.
+
+/// Any JSON value: the MCP server table an app hands over, and a tool call's input, pass through untouched.
+public enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let b): try c.encode(b)
+        case .number(let n): try c.encode(n)
+        case .string(let s): try c.encode(s)
+        case .array(let a): try c.encode(a)
+        case .object(let o): try c.encode(o)
+        }
+    }
+
+    /// From JSONSerialization's output (NSNumber booleans are told apart from numbers by their type id).
+    public init(any value: Any) {
+        switch value {
+        case let n as NSNumber where CFGetTypeID(n) == CFBooleanGetTypeID(): self = .bool(n.boolValue)
+        case let n as NSNumber: self = .number(n.doubleValue)
+        case let s as String: self = .string(s)
+        case let a as [Any]: self = .array(a.map(JSONValue.init(any:)))
+        case let o as [String: Any]: self = .object(o.mapValues(JSONValue.init(any:)))
+        default: self = .null
+        }
+    }
+
+    /// The compact JSON text of this value.
+    public var jsonText: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "null"
+    }
+}
+
+/// The calls, as their names travel.
+public enum Call: String, Codable, Sendable, CaseIterable {
+    case accounts, connect, remove, usage, open, send, steer, stop, close, run
+}
+
+/// One request line. Fields a call does not use stay nil and are left out of the line.
+public struct Request: Codable, Equatable, Sendable {
+    public var id: String
+    public var call: Call
+    /// connect, remove, open, run: which account. open and run default to the provider's account named default.
+    public var account: String?
+    /// connect: "claude" or "api".
+    public var provider: String?
+    /// connect with provider api: the server's base URL, for example https://openrouter.ai/api/v1.
+    public var baseURL: String?
+    /// connect with provider api: the key, saved in the login Keychain and never written to a file.
+    public var key: String?
+    /// connect: the code pasted from the sign-in page, sent on a second connect call for the same account.
+    public var code: String?
+    /// open, run: the model's full id.
+    public var model: String?
+    public var system: String?
+    /// open, run: Claude Code's mcpServers table, as `--mcp-config` takes it.
+    public var mcpServers: [String: JSONValue]?
+    public var allowedTools: [String]?
+    /// open, run: the folder the agent works in; a fresh empty folder when nil.
+    public var cwd: String?
+    /// open, run: Claude Code's --effort (low, medium, high); its own default when nil.
+    public var effort: String?
+    /// send, steer, stop, close.
+    public var sessionId: String?
+    /// send, steer, run.
+    public var text: String?
+
+    public init(id: String, call: Call, account: String? = nil, provider: String? = nil, baseURL: String? = nil,
+                key: String? = nil, code: String? = nil, model: String? = nil, system: String? = nil,
+                mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
+                effort: String? = nil, sessionId: String? = nil, text: String? = nil) {
+        self.id = id; self.call = call; self.account = account; self.provider = provider; self.baseURL = baseURL
+        self.key = key; self.code = code; self.model = model; self.system = system; self.mcpServers = mcpServers
+        self.allowedTools = allowedTools; self.cwd = cwd; self.effort = effort; self.sessionId = sessionId
+        self.text = text
+    }
+}
+
+/// One account as `accounts` lists it.
+public struct AccountInfo: Codable, Equatable, Sendable {
+    public var name: String
+    public var provider: String
+    /// ready, signed_out, not_found, too_old or no_key.
+    public var status: String
+    /// What to do when not ready, as one line ("Sign in to Claude Code"); nil when ready.
+    public var setup: String?
+    public var baseURL: String?
+
+    public init(name: String, provider: String, status: String, setup: String? = nil, baseURL: String? = nil) {
+        self.name = name; self.provider = provider; self.status = status; self.setup = setup; self.baseURL = baseURL
+    }
+}
+
+/// One rate-limit window: how much of it is used and when it starts afresh.
+public struct Window: Codable, Equatable, Sendable {
+    /// Percent used, 0 to 100.
+    public var usedPercent: Double
+    /// Unix seconds.
+    public var resetsAt: Double?
+    public init(usedPercent: Double, resetsAt: Double?) { self.usedPercent = usedPercent; self.resetsAt = resetsAt }
+}
+
+/// One account's limits as Claude Code last reported them; windows nil until a turn has reported them.
+public struct Usage: Codable, Equatable, Sendable {
+    public var account: String
+    public var provider: String
+    /// allowed, allowed_warning or rejected, as the provider said it; nil when unknown.
+    public var status: String?
+    public var fiveHour: Window?
+    public var sevenDay: Window?
+    /// Unix seconds when these were read.
+    public var readAt: Double?
+
+    public init(account: String, provider: String, status: String? = nil, fiveHour: Window? = nil,
+                sevenDay: Window? = nil, readAt: Double? = nil) {
+        self.account = account; self.provider = provider; self.status = status; self.fiveHour = fiveHour
+        self.sevenDay = sevenDay; self.readAt = readAt
+    }
+}
+
+/// The event kinds, as their names travel.
+public enum EventKind: String, Codable, Sendable {
+    /// open: the session is running; carries sessionId.
+    case opened
+    case text
+    case toolCall = "tool_call"
+    case usage
+    /// The reply ended early; reason says why (stopped, limit, exited).
+    case cutOff = "cut_off"
+    /// connect: open this address in a browser to sign in.
+    case openURL = "open_url"
+    /// connect: the sign-in page shows a code; send it back on connect with code.
+    case pasteCode = "paste_code"
+    case accounts
+    /// The call ended. Always the last event of a call that did not fail.
+    case done
+    /// The call failed; code and message say why. Always the last event of a call that failed.
+    case error
+}
+
+/// One event line.
+public struct Event: Codable, Equatable, Sendable {
+    public var id: String
+    public var event: EventKind
+    public var sessionId: String?
+    public var text: String?
+    /// tool_call: the tool's name and its input.
+    public var name: String?
+    public var input: JSONValue?
+    public var url: String?
+    public var accounts: [AccountInfo]?
+    /// usage: from a turn, one account; from the usage call, every account.
+    public var usage: [Usage]?
+    /// cut_off: stopped, limit or exited.
+    public var reason: String?
+    /// error: a stable code (see docs/protocol.md) and a sentence.
+    public var code: String?
+    public var message: String?
+
+    public init(id: String, event: EventKind, sessionId: String? = nil, text: String? = nil, name: String? = nil,
+                input: JSONValue? = nil, url: String? = nil, accounts: [AccountInfo]? = nil, usage: [Usage]? = nil,
+                reason: String? = nil, code: String? = nil, message: String? = nil) {
+        self.id = id; self.event = event; self.sessionId = sessionId; self.text = text; self.name = name
+        self.input = input; self.url = url; self.accounts = accounts; self.usage = usage; self.reason = reason
+        self.code = code; self.message = message
+    }
+
+    public static func error(_ id: String, _ code: ErrorCode, _ message: String) -> Event {
+        Event(id: id, event: .error, code: code.rawValue, message: message)
+    }
+
+    /// done or error: nothing more comes for this id.
+    public var ends: Bool { event == .done || event == .error }
+}
+
+/// Error codes a client can act on without reading the sentence.
+public enum ErrorCode: String, Codable, Sendable {
+    case badRequest = "bad_request"
+    case unknownAccount = "unknown_account"
+    case unknownSession = "unknown_session"
+    case notReady = "not_ready"
+    case noKey = "no_key"
+    case busy
+    case noTurn = "no_turn"
+    case refused
+    case failed
+}
+
+/// One line of the wire: compact JSON with no line break inside (JSONEncoder escapes them in strings).
+public enum Wire {
+    public static func line<T: Encodable>(_ value: T) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var data = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        data.append(0x0A)
+        return data
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, _ line: Data) throws -> T {
+        try JSONDecoder().decode(type, from: line)
+    }
+}
+
+/// Where agent-link keeps its socket and folders: AGENT_LINK_HOME when set (tests and checks use a scratch one),
+/// else ~/Library/Application Support/agent-link.
+public enum AgentLinkHome {
+    public static func url(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let home = environment["AGENT_LINK_HOME"], !home.isEmpty { return URL(fileURLWithPath: home) }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("agent-link")
+    }
+
+    public static func socket(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        url(environment: environment).appendingPathComponent("agent-link.sock")
+    }
+}

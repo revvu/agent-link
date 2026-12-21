@@ -1,0 +1,228 @@
+import Foundation
+
+/// Why a client call failed.
+public struct AgentLinkError: Error, Equatable, CustomStringConvertible, Sendable {
+    /// An ErrorCode's raw value, or "not_running" when the daemon could not be reached, or "disconnected".
+    public var code: String
+    public var message: String
+    public init(code: String, message: String) { self.code = code; self.message = message }
+    public var description: String { "\(code): \(message)" }
+
+    public static let notRunningCode = "not_running"
+}
+
+/// A connection to agentlinkd. Each call returns its events as a stream that ends after done, and throws on error.
+/// One connection carries any number of calls at once; closing it (or dropping the client) ends them.
+public final class AgentLinkClient: @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var waiting: [String: AsyncThrowingStream<Event, Error>.Continuation] = [:]
+    private var closed = false
+    private var counter = 0
+
+    /// Connects to the daemon's socket; throws not_running when nothing listens there.
+    public init(socket: URL = AgentLinkHome.socket()) throws {
+        fd = try Self.connect(socket.path)
+        // The reader owns the descriptor's close, so it is closed even when the client went away first.
+        let reader = Thread { [weak self, fd] in
+            Self.read(fd: fd) { self?.deliver($0) } end: { self?.endAll() }
+            Darwin.close(fd)
+        }
+        reader.name = "agent-link client reader"
+        reader.start()
+    }
+
+    deinit { close() }
+
+    public func close() {
+        let first = lock.withLock { () -> Bool in
+            defer { closed = true }
+            return !closed
+        }
+        // shutdown wakes the reader thread's read; it then ends every waiting call and closes the descriptor.
+        if first { Darwin.shutdown(fd, SHUT_RDWR) }
+    }
+
+    // MARK: - Calls
+
+    /// Sends one request and streams its events, done included; an error event is thrown instead.
+    public func call(_ request: Request) -> AsyncThrowingStream<Event, Error> {
+        AsyncThrowingStream { continuation in
+            let sent = lock.withLock { () -> Bool in
+                guard !closed else { return false }
+                waiting[request.id] = continuation
+                return true
+            }
+            guard sent else {
+                continuation.finish(throwing: AgentLinkError(code: "disconnected", message: "The connection to agentlinkd is closed."))
+                return
+            }
+            let line = Wire.line(request)
+            let ok = line.withUnsafeBytes { raw -> Bool in
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    if n <= 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+            if !ok {
+                lock.withLock { _ = waiting.removeValue(forKey: request.id) }
+                continuation.finish(throwing: AgentLinkError(code: "disconnected", message: "Could not write to agentlinkd."))
+            }
+        }
+    }
+
+    /// A fresh request id for this connection.
+    public func nextID() -> String { lock.withLock { counter += 1; return "c\(counter)" } }
+
+    /// Every event of a call, collected; throws on error.
+    public func collect(_ request: Request) async throws -> [Event] {
+        var out: [Event] = []
+        for try await e in call(request) { out.append(e) }
+        return out
+    }
+
+    public func accounts() async throws -> [AccountInfo] {
+        try await collect(Request(id: nextID(), call: .accounts)).first { $0.event == .accounts }?.accounts ?? []
+    }
+
+    public func usage() async throws -> [Usage] {
+        try await collect(Request(id: nextID(), call: .usage)).first { $0.event == .usage }?.usage ?? []
+    }
+
+    /// Starts a session warm and gives its id.
+    public func open(model: String, system: String? = nil, account: String? = nil,
+                     mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
+                     effort: String? = nil) async throws -> String {
+        let events = try await collect(Request(id: nextID(), call: .open, account: account, model: model, system: system,
+                                               mcpServers: mcpServers, allowedTools: allowedTools, cwd: cwd, effort: effort))
+        guard let id = events.first(where: { $0.event == .opened })?.sessionId else {
+            throw AgentLinkError(code: "failed", message: "agentlinkd opened no session.")
+        }
+        return id
+    }
+
+    /// One turn: text, tool_call, usage and cut_off events, then done.
+    public func send(_ sessionId: String, _ text: String) -> AsyncThrowingStream<Event, Error> {
+        call(Request(id: nextID(), call: .send, sessionId: sessionId, text: text))
+    }
+
+    /// Redirects the running turn with more words; the turn's own send stream carries the rest of the reply.
+    public func steer(_ sessionId: String, _ text: String) async throws {
+        _ = try await collect(Request(id: nextID(), call: .steer, sessionId: sessionId, text: text))
+    }
+
+    /// Stops the running turn; its send stream ends with cut_off (stopped) and done. The session stays open.
+    public func stop(_ sessionId: String) async throws {
+        _ = try await collect(Request(id: nextID(), call: .stop, sessionId: sessionId))
+    }
+
+    public func close(_ sessionId: String) async throws {
+        _ = try await collect(Request(id: nextID(), call: .close, sessionId: sessionId))
+    }
+
+    /// open, send and close in one call.
+    public func run(model: String, text: String, system: String? = nil, account: String? = nil,
+                    mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
+                    effort: String? = nil) -> AsyncThrowingStream<Event, Error> {
+        call(Request(id: nextID(), call: .run, account: account, model: model, system: system, mcpServers: mcpServers,
+                     allowedTools: allowedTools, cwd: cwd, effort: effort, text: text))
+    }
+
+    // MARK: - The connection
+
+    private func deliver(_ event: Event) {
+        let continuation = lock.withLock { () -> AsyncThrowingStream<Event, Error>.Continuation? in
+            event.ends ? waiting.removeValue(forKey: event.id) : waiting[event.id]
+        }
+        guard let continuation else { return }
+        if event.event == .error {
+            continuation.finish(throwing: AgentLinkError(code: event.code ?? "failed", message: event.message ?? ""))
+            return
+        }
+        continuation.yield(event)
+        if event.ends { continuation.finish() }
+    }
+
+    private func endAll() {
+        let all = lock.withLock { () -> [AsyncThrowingStream<Event, Error>.Continuation] in
+            closed = true
+            defer { waiting = [:] }
+            return Array(waiting.values)
+        }
+        for c in all { c.finish(throwing: AgentLinkError(code: "disconnected", message: "agentlinkd closed the connection.")) }
+    }
+
+    public static func connect(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw AgentLinkError(code: AgentLinkError.notRunningCode, message: "No socket: errno \(errno).") }
+        var addr = try UnixAddress(path)
+        let ok = withUnsafePointer(to: &addr.raw) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard ok == 0 else {
+            Darwin.close(fd)
+            throw AgentLinkError(code: AgentLinkError.notRunningCode,
+                                 message: "agentlinkd is not running (nothing listens at \(path)).")
+        }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        return fd
+    }
+
+    /// Reads lines until the socket ends, decoding each as an Event; lines that do not decode are skipped.
+    static func read(fd: Int32, _ each: (Event) -> Void, end: () -> Void) {
+        var reader = LineReader(fd: fd)
+        while let line = reader.next() {
+            if let e = try? Wire.decode(Event.self, line) { each(e) }
+        }
+        end()
+    }
+}
+
+/// A sockaddr_un for a path, refused when the path is longer than the 104 bytes the field holds.
+public struct UnixAddress {
+    public var raw = sockaddr_un()
+
+    public init(_ path: String) throws {
+        raw.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let room = MemoryLayout.size(ofValue: raw.sun_path)
+        guard bytes.count < room else {
+            throw AgentLinkError(code: "bad_request", message: "Socket path is \(bytes.count) bytes; the most is \(room - 1).")
+        }
+        withUnsafeMutableBytes(of: &raw.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+            buf[bytes.count] = 0
+        }
+        raw.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    }
+}
+
+/// Splits what a descriptor gives into lines on line feed alone.
+public struct LineReader {
+    let fd: Int32
+    private var buffer = Data()
+    private var ended = false
+
+    public init(fd: Int32) { self.fd = fd }
+
+    /// The next line without its line feed; nil at the end of the stream. A last line with no line feed is dropped:
+    /// a peer that went away mid-line sent half an object.
+    public mutating func next() -> Data? {
+        while true {
+            if let i = buffer.firstIndex(of: 0x0A) {
+                let line = buffer[buffer.startIndex..<i]
+                buffer = Data(buffer[(i + 1)...])
+                return Data(line)
+            }
+            if ended { return nil }
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { ended = true; continue }
+            buffer.append(contentsOf: chunk[0..<n])
+        }
+    }
+}
