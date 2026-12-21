@@ -310,16 +310,29 @@ enum LoginKeychain {
 }
 
 /// The pids of this test process's own `codex app-server` children.
-func appServerPids() -> [String] {
-    let p = Process()
-    let out = Pipe()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-    p.arguments = ["-P", String(getpid()), "-f", "app-server"]
-    p.standardOutput = out
-    try? p.run()
-    p.waitUntilExit()
-    return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        .split(separator: "\n").map(String.init)
+/// The app-servers this test process started for sessions of the daemon at `home`: those working in its sessions
+/// folder, which leaves out status checks and any other test's Codex.
+func appServerPids(of home: URL) -> [String] {
+    func output(_ tool: String, _ arguments: [String]) -> String {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = arguments
+        p.standardOutput = out
+        try? p.run()
+        p.waitUntilExit()
+        return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+    // realpath, as lsof prints it: resolvingSymlinksInPath drops the /private that the temporary folder's real path has.
+    guard let real = realpath(home.path, nil) else { return [] }
+    defer { free(real) }
+    let sessions = String(cString: real) + "/sessions/"
+    return output("/usr/bin/pgrep", ["-P", String(getpid()), "-f", "app-server"]).split(separator: "\n").map(String.init)
+        .filter { pid in
+            // lsof -Fn prints the working folder on its n line.
+            output("/usr/sbin/lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"]).split(separator: "\n")
+                .contains { $0.hasPrefix("n") && ($0.dropFirst() + "/").hasPrefix(sessions) }
+        }
 }
 
 /// The modification date of Codex's own sign-in file, ~/.codex/auth.json; never its contents.
@@ -351,16 +364,16 @@ func codexSignInDate() -> Date? {
                                                          provider: "codex", mcpServers: echo, allowedTools: ["mcp__echo__echo"])
         var kept = ["opened on: \(account ?? "none")"]
         let one = await drain(client.send(id, "Reply with only the word: one"))
-        let pid = appServerPids()
+        let pid = appServerPids(of: home)
         let tool = await drain(client.send(id, "Call the echo tool with text agent-link-check, then tell me what it returned."))
         let shell = await drain(client.send(id, "Run the shell command `echo agent-link-shell` and tell me its output."))
         let echoed = (try? String(contentsOf: calls, encoding: .utf8)) ?? ""
         kept += lines(one.events) + lines(tool.events) + lines(shell.events)
-            + ["app-server pids after turn 1: \(pid), after turn 3: \(appServerPids())", "echo calls: \(echoed)"]
+            + ["app-server pids after turn 1: \(pid), after turn 3: \(appServerPids(of: home))", "echo calls: \(echoed)"]
         #expect(account == "codex")
         #expect(text(one.events).lowercased().contains("one"))
         #expect(pid.count == 1)
-        #expect(appServerPids() == pid)
+        #expect(appServerPids(of: home) == pid)
         #expect(tool.events.contains { $0.event == .toolCall && $0.name == "mcp__echo__echo" })
         #expect(echoed.contains("agent-link-check"))
         #expect(text(tool.events).contains("agent-link-check"))
@@ -379,26 +392,26 @@ func codexSignInDate() -> Date? {
         try await Task.sleep(for: .seconds(4))
         try await client.stop(id)
         let s = await stopped.value
-        kept += lines(s.events) + ["app-server pids after the stop: \(appServerPids())"]
+        kept += lines(s.events) + ["app-server pids after the stop: \(appServerPids(of: home))"]
         #expect(s.events.first { $0.event == .cutOff }?.reason == "stopped")
         #expect(s.events.last?.event == .done)
         // Stopped through turn/interrupt: the same warm app-server.
-        #expect(appServerPids() == pid)
+        #expect(appServerPids(of: home) == pid)
 
         let steered = Task { await drain(client.send(id, long)) }
         try await Task.sleep(for: .seconds(4))
         try await client.steer(id, "Stop counting. Reply with only the word: steered")
         let st = await steered.value
-        kept += lines(st.events) + ["app-server pids after the steer: \(appServerPids())"]
+        kept += lines(st.events) + ["app-server pids after the steer: \(appServerPids(of: home))"]
         #expect(st.error == nil)
         #expect(text(st.events).lowercased().contains("steered"))
-        #expect(appServerPids() == pid)
+        #expect(appServerPids(of: home) == pid)
         try await client.close(id)
         try await Task.sleep(for: .seconds(2))
-        kept += ["app-server pids after close: \(appServerPids())",
+        kept += ["app-server pids after close: \(appServerPids(of: home))",
                  "~/.codex sign-in file date unchanged: \(codexSignInDate() == signedIn)"]
         keep("codex-session", kept)
-        #expect(appServerPids().isEmpty)
+        #expect(appServerPids(of: home).isEmpty)
         #expect(codexSignInDate() == signedIn)
     }
 
@@ -473,7 +486,7 @@ func codexSignInDate() -> Date? {
                 "config.toml while waiting: \(config ?? "none")",
                 "folder after cancel exists: \(FileManager.default.fileExists(atPath: folder.path))",
                 "remove after cleanup: \(removing.error?.code ?? "no error")",
-                "app-server pids after cancel: \(appServerPids())",
+                "app-server pids after cancel: \(appServerPids(of: home))",
                 "accounts before: \(before)", "accounts after: \(after)",
                 "~/.codex sign-in file date unchanged: \(codexSignInDate() == signedIn)"])
         #expect(events.map(\.event) == [.openURL])
@@ -482,7 +495,7 @@ func codexSignInDate() -> Date? {
         #expect(config == "cli_auth_credentials_store = \"file\"\n")
         #expect(removing.error?.code == "unknown_account")
         #expect(!FileManager.default.fileExists(atPath: folder.path))
-        #expect(appServerPids().isEmpty)
+        #expect(appServerPids(of: home).isEmpty)
         #expect(before == ["default", "codex"])
         #expect(after == before)
         #expect(codexSignInDate() == signedIn)

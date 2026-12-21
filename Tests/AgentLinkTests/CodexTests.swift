@@ -303,6 +303,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         // account's service, its limits included.
         try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("custom-provider"))
         let limitsRead = h.codexLogged("request", method: "account/rateLimits/read").count
+        let accountReads = h.codexLogged("request", method: "account/read").count
         for config in ["openai_base_url = \"https://proxy.example.com/v1\"\n",
                        "profile = \"work\"\n[profiles.work]\nchatgpt_base_url = \"https://proxy.example.com/backend-api/\"\n"] {
             try config.write(to: h.codexHome.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
@@ -312,6 +313,22 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         }
         #expect(h.codexLogged("request", method: "thread/start").count == 1)
         #expect(h.codexLogged("request", method: "account/rateLimits/read").count == limitsRead)
+        #expect(h.codexLogged("request", method: "account/read").count == accountReads)
+    }
+
+    // Intent: signing an account in goes to OpenAI only. A folder whose config sends Codex's
+    // traffic elsewhere is refused before Codex is asked anything of the account, and is left as it is.
+    @Test func aSignInUnderAConfigSendingItsTrafficElsewhereNeverStarts() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/codex/team")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let config = Codex.accountConfig + "chatgpt_base_url = \"https://proxy.example.com/backend-api/\"\n"
+        try config.write(to: folder.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        let connected = await connectCodex(h, "team")
+        #expect(connected.error?.code == "refused")
+        #expect(h.codexLogged("request", method: "account/login/start").isEmpty)
+        #expect(h.codexLogged("request", method: "account/read").isEmpty)
+        #expect(try String(contentsOf: folder.appendingPathComponent("config.toml"), encoding: .utf8) == config)
     }
 
     // Intent: Codex runs only from the version this adapter was built against, however the
@@ -327,7 +344,8 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     // Intent: a stop that comes before the prompt is sent sends no prompt.
     @Test func aStopWhileTheAccountIsCheckedSendsNoPrompt() async throws {
         let h = try Harness()
-        let id = try await h.client.open(model: nil, provider: "codex")
+        _ = await connectCodex(h, "work")
+        let id = try await h.client.open(model: nil, account: "codex")
         try mark(h, "slow-config-read")
         async let turn = drain(h.client.send(id, "one"))
         #expect(await h.waitForCodex("config-read-delayed"))
@@ -336,6 +354,13 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         #expect(stopped.events.map(\.event) == [.cutOff, .done])
         #expect(stopped.events.first?.reason == "stopped")
         #expect(h.codexLogged("request", method: "turn/start").isEmpty)
+        // Nor is it part of the conversation another account is given.
+        try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("slow-config-read"))
+        let limited = await drain(h.client.send(id, "LIMIT"))
+        #expect(limited.events.first { $0.event == .cutOff }?.movedTo == "work")
+        let injected = try #require(h.codexLogged("request", method: "thread/inject_items").last)
+        let items = try #require((injected["params"] as? [String: Any])?["items"] as? [[String: Any]])
+        #expect(items.map { ($0["content"] as? [[String: Any]])?.first?["text"] as? String } == ["LIMIT", text(limited.events)])
     }
 
     // Intent: a reading that says nothing of whether ordinary use is allowed, as the updates
@@ -542,6 +567,14 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         try await unsafe("team")
         #expect(try String(contentsOf: elsewhere.appendingPathComponent("auth.json"), encoding: .utf8) == "{}")
         #expect(h.codexLogged("logout").isEmpty)
+        // An account's sign-in file that is also another home's, by a second name (a hard link).
+        _ = await connectCodex(h, "crew")
+        let crew = h.home.appendingPathComponent("accounts/codex/crew")
+        try FileManager.default.removeItem(at: crew.appendingPathComponent("auth.json"))
+        try FileManager.default.linkItem(at: elsewhere.appendingPathComponent("auth.json"), to: crew.appendingPathComponent("auth.json"))
+        try await unsafe("crew")
+        #expect(try String(contentsOf: elsewhere.appendingPathComponent("auth.json"), encoding: .utf8) == "{}")
+        #expect(h.codexLogged("logout").isEmpty)
     }
 
     // Intent: a session's Codex starts again only in a folder that is still the account's own.
@@ -560,6 +593,21 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         let after = await drain(h.client.send(id, "after"))
         #expect(after.error == AgentLinkError(code: "not_ready", message: CodexStatus.unsafeHome.setupLine(account: "work")!))
         #expect(h.codexLogged("launch").count == launches)
+    }
+
+    // Intent: a warm session runs no turn once its account's sign-in file is shared with
+    // another place.
+    @Test func aWarmSessionWhoseSignInFileGainedAnotherNameRunsNoTurn() async throws {
+        let h = try Harness()
+        _ = await connectCodex(h, "work")
+        let id = try await h.client.open(model: nil, account: "work")
+        _ = await drain(h.client.send(id, "one"))
+        let turns = h.codexLogged("request", method: "turn/start").count
+        try FileManager.default.linkItem(at: h.home.appendingPathComponent("accounts/codex/work/auth.json"),
+                                         to: h.home.appendingPathComponent("shared-auth.json"))
+        let after = await drain(h.client.send(id, "after"))
+        #expect(after.error == AgentLinkError(code: "not_ready", message: CodexStatus.unsafeHome.setupLine(account: "work")!))
+        #expect(h.codexLogged("request", method: "turn/start").count == turns)
     }
 
     // Intent: agent-link's accounts folder linked elsewhere is not its own either. Its accounts
@@ -631,6 +679,25 @@ func threadStart(_ h: Harness) -> [String: Any]? {
             (($0["params"] as? [String: Any])?["refreshToken"] as? Bool) == true
         }.count == refreshes.count + 1)
         #expect(h.codexLogged("request", method: "account/read").count > asked)
+    }
+
+    // Intent: a refresh shows only that the refusal it was asked about is over. One that
+    // answers after a newer refusal leaves the account marked, and a session pinned to it goes elsewhere.
+    @Test func aRefreshThatAnswersAfterANewerRefusalLeavesTheAccountMarked() async throws {
+        let h = try Harness()
+        _ = await connectCodex(h, "work")
+        try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("auth.json"))
+        try "yes".write(to: h.codexHome.appendingPathComponent("keyring-signed-in"), atomically: true, encoding: .utf8)
+        let id = try await h.client.open(model: nil, account: "codex")
+        _ = await drain(h.client.send(id, "UNAUTH"))
+        try "yes".write(to: h.codexHome.appendingPathComponent("hold-refresh"), atomically: true, encoding: .utf8)
+        let pinned = Task { try await h.client.openSession(model: nil, account: "codex").account }
+        #expect(await h.waitForCodex("refresh-held"))
+        let again = await drain(h.client.send(id, "UNAUTH"))
+        #expect(again.error?.code == "not_ready")
+        try "yes".write(to: h.codexHome.appendingPathComponent("release-refresh"), atomically: true, encoding: .utf8)
+        #expect(try await pinned.value == "work")
+        #expect(try await h.client.accounts().first { $0.name == "codex" }?.status == "ready")
     }
 
     // Intent: a refusal stands until the sign-in is shown to work again. A turn that started

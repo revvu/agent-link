@@ -212,12 +212,18 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
         }
         #expect(items.map(said) == [["user", "input_text", "hello"], ["assistant", "output_text", text(hello.events)],
                                     ["user", "input_text", "LIMIT"], ["assistant", "output_text", text(limited.events)]])
-        // The old account's app-server has ended; the next turn runs on the new account's.
-        #expect(await h.waitForCodex("ended"))
-        #expect(h.codexLogged("ended").contains { $0["codex_home"] is NSNull })
+        // The old account's app-server, the one that ran the turns, has ended; the next turn runs on the
+        // app-server the conversation was given to.
+        let old = try #require(h.codexLogged("request", method: "turn/start").first?["pid"] as? Int)
+        var ended = false
+        for _ in 0..<500 where !ended {
+            ended = h.codexLogged("ended").contains { $0["pid"] as? Int == old }
+            if !ended { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        #expect(ended)
         let next = await drain(h.client.send(id, "next"))
         #expect(text(next.events) == "Reply to: next.")
-        #expect(h.codexLogged("request", method: "turn/start").last?["codex_home"] as? String == folder)
+        #expect(h.codexLogged("request", method: "turn/start").last?["pid"] as? Int == injected["pid"] as? Int)
     }
 
     @Test func aClaudeSessionAtItsLimitMovesToAnotherClaudeAccountWithItsConversation() async throws {
@@ -316,6 +322,31 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
             ((($0["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"]) as? String
         }
         #expect(!texts.contains("overlap"))
+        // work was given the turn that ran, and nothing of the refused one.
+        let injected = try #require(h.codexLogged("request", method: "thread/inject_items").last)
+        #expect(injected["codex_home"] as? String == codexFolder(h, "work").path)
+        let items = try #require((injected["params"] as? [String: Any])?["items"] as? [[String: Any]])
+        #expect(items.map { ($0["content"] as? [[String: Any]])?.first?["text"] as? String } == ["LIMIT", text(moved.events)])
+    }
+
+    // Intent: a session closed while it moves ends there. The account it was moving to gets
+    // no thread and none of the conversation, and is free for the next session.
+    @Test func aSessionClosedWhileItMovesGivesTheOtherAccountNothing() async throws {
+        let h = try Harness()
+        _ = await connectCodex(h, "work")
+        let (id, _) = try await h.client.openSession(model: nil, account: "codex")
+        try "yes".write(to: codexFolder(h, "work").appendingPathComponent("slow-initialize"), atomically: true, encoding: .utf8)
+        let limited = Task { await drain(h.client.send(id, "LIMIT")) }
+        #expect(await h.waitForCodex("initialize-delayed"))
+        try await h.client.close(id)
+        // A session pinned to work waits for work's gate, which the move holds until it is over.
+        #expect(try await open(h, account: "work") == "work")
+        _ = await limited.value
+        let atWork = { (method: String) in
+            h.codexLogged("request", method: method).filter { $0["codex_home"] as? String == codexFolder(h, "work").path }
+        }
+        #expect(atWork("thread/inject_items").isEmpty)
+        #expect(atWork("thread/start").count == 1)
     }
 
     /// Holds `name`'s gate, runs `start` (a call that waits for that gate), and once it waits, runs `meanwhile`
@@ -395,5 +426,130 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, account: "codex", provider: "claude",
                                                   model: "claude-haiku-5-5")))
         #expect(r.error?.code == "bad_request")
+    }
+}
+
+/// Opens once; every wait before and after goes on.
+final class Latch: @unchecked Sendable {
+    private let state = Guarded<(open: Bool, waiting: [CheckedContinuation<Void, Never>])>((false, []))
+    func wait() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            if state.with({ s -> Bool in
+                if !s.open { s.waiting.append(c) }
+                return s.open
+            }) { c.resume() }
+        }
+    }
+    func open() {
+        let waiting = state.with { s -> [CheckedContinuation<Void, Never>] in
+            s.open = true
+            defer { s.waiting = [] }
+            return s.waiting
+        }
+        for w in waiting { w.resume() }
+    }
+}
+
+/// An account's session whose turns and steers do what the test says, when it says.
+final class ScriptedSession: AgentSession, @unchecked Sendable {
+    let id = "inner"
+    let account = "first"
+    let onSend: @Sendable (String, String, @escaping Emit, @escaping @Sendable () -> Void) async -> Void
+    let onSteer: @Sendable (String) async -> Bool
+    init(send: @escaping @Sendable (String, String, @escaping Emit, @escaping @Sendable () -> Void) async -> Void,
+         steer: @escaping @Sendable (String) async -> Bool = { _ in false }) {
+        onSend = send
+        onSteer = steer
+    }
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async {
+        await onSend(text, requestID, emit, accepted)
+    }
+    func steer(_ text: String) async -> Bool { await onSteer(text) }
+    func stop() -> Bool { false }
+    func beginClose() {}
+    func close() {}
+}
+
+// A routed session's turn, with an account's session the test drives. Intent: the turn is
+// the session's until its done or error, and the conversation it carries to another account holds only words the
+// account's session took.
+@Suite(.timeLimit(.minutes(1))) struct RoutedSessionTests {
+    /// A turn that ends on the limit once `end` opens, with a steer answered `answer` once `answered` opens. The
+    /// conversation the session moved with, or nil when it did not move.
+    func limitedTurnWithASteer(answer: Bool) async -> (steered: Bool, moved: [HistoryEntry]?) {
+        let end = Latch(), steering = Latch(), answered = Latch(), took = Latch()
+        let inner = ScriptedSession(send: { _, requestID, emit, accepted in
+            accepted()
+            took.open()
+            emit(Event(id: requestID, event: .text, sessionId: "inner", text: "reply"))
+            await end.wait()
+            emit(Event(id: requestID, event: .cutOff, sessionId: "inner", reason: "limit"))
+            emit(Event(id: requestID, event: .done, sessionId: "inner"))
+        }, steer: { _ in
+            steering.open()
+            await answered.wait()
+            return answer
+        })
+        let moved = Guarded<[HistoryEntry]?>(nil)
+        let routed = RoutedSession(id: "s", provider: "codex", inner: inner, move: { _, history, _ in
+            moved.with { $0 = history }
+            return nil
+        }, touched: { _ in })
+        let turn = Task { await routed.send("first", requestID: "r", emit: { _ in }) }
+        await took.wait()
+        let steer = Task { await routed.steer("extra") }
+        await steering.wait()
+        // The account's session ends the turn before it answers the steer.
+        end.open()
+        try? await Task.sleep(for: .milliseconds(100))
+        answered.open()
+        let steered = await steer.value
+        await turn.value
+        return (steered, moved.with { $0 })
+    }
+
+    @Test func aSteerRefusedAfterTheTurnEndedIsNotCarried() async {
+        let (steered, moved) = await limitedTurnWithASteer(answer: false)
+        #expect(!steered)
+        #expect(moved == [HistoryEntry(role: .user, text: "first"), HistoryEntry(role: .assistant, text: "reply")])
+    }
+
+    @Test func aSteerTakenAfterTheTurnEndedIsCarriedWithIt() async {
+        let (steered, moved) = await limitedTurnWithASteer(answer: true)
+        #expect(steered)
+        #expect(moved == [HistoryEntry(role: .user, text: "first\nextra"), HistoryEntry(role: .assistant, text: "reply")])
+    }
+
+    // The error reaches the client only once the session is free: a send made as it arrives is taken, not busy.
+    @Test func aTurnsErrorArrivesOnlyOnceTheSessionIsFree() async {
+        let returning = Latch(), errored = Latch()
+        let sends = Guarded(0)
+        let inner = ScriptedSession(send: { _, requestID, emit, accepted in
+            accepted()
+            guard sends.with({ n -> Int in n += 1; return n }) == 1 else {
+                return emit(Event(id: requestID, event: .done, sessionId: "inner"))
+            }
+            emit(.error(requestID, .failed, "It failed."))
+            errored.open()
+            await returning.wait()
+        })
+        let routed = RoutedSession(id: "s", provider: "codex", inner: inner, move: { _, _, _ in nil }, touched: { _ in })
+        let next = Guarded<Task<[Event], Never>?>(nil)
+        let turn = Task {
+            await routed.send("first", requestID: "r1", emit: { event in
+                guard event.event == .error else { return }
+                next.with { $0 = Task {
+                    let got = Guarded<[Event]>([])
+                    await routed.send("second", requestID: "r2", emit: { e in got.with { $0.append(e) } })
+                    return got.with { $0 }
+                } }
+            })
+        }
+        await errored.wait()
+        try? await Task.sleep(for: .milliseconds(100))
+        returning.open()
+        await turn.value
+        let second = await next.with { $0 }?.value
+        #expect(second?.map(\.event) == [.done])
     }
 }

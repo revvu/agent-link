@@ -105,13 +105,18 @@ public enum Codex {
             return [chosen, config?[key]].compactMap { $0 }.first { $0 != .null }
         }
 
+        /// The config sends the model's and the account's traffic only to OpenAI's own servers.
+        var throughOpenAI: Bool {
+            let provider = setting("model_provider")
+            return config != nil && (provider == nil || provider?.string == "openai")
+                && setting("openai_base_url") == nil && setting("chatgpt_base_url") == nil
+        }
+
         func status(extraHome: Bool) -> CodexStatus {
             if extraHome, setting("cli_auth_credentials_store")?.string != "file" { return .unsafeHome }
+            guard throughOpenAI else { return .notPlan }
             guard let accountType else { return .signedOut }
-            let provider = setting("model_provider")
-            guard accountType == "chatgpt", config != nil, provider == nil || provider?.string == "openai",
-                  setting("openai_base_url") == nil, setting("chatgpt_base_url") == nil else { return .notPlan }
-            return .ready
+            return accountType == "chatgpt" ? .ready : .notPlan
         }
 
         /// The names of the MCP servers the config names; nil when it names them in a form that cannot be read.
@@ -121,16 +126,20 @@ public enum Codex {
         }
     }
 
-    /// Reads the account and the effective config as seen from `cwd` (its project layers included).
+    /// Reads the effective config as seen from `cwd` (its project layers included), then the account. The account is
+    /// not read under a config that sends its traffic elsewhere: reading it can reach the ChatGPT address.
     static func inspect(_ server: CodexAppServer, cwd: URL?, refresh: Bool = false) async throws -> Inspection {
         let read = try await server.request("config/read", .object(cwd.map { ["cwd": .string($0.path)] } ?? [:]))
+        let configOnly = Inspection(accountType: nil, config: read["config"]?.objectValue)
+        guard configOnly.throughOpenAI else { return configOnly }
         let account = try await server.request("account/read", .object(["refreshToken": .bool(refresh)]))
-        return Inspection(accountType: account["account"]?["type"]?.string, config: read["config"]?.objectValue)
+        return Inspection(accountType: account["account"]?["type"]?.string, config: configOnly.config)
     }
 
     /// Why an extra account's folder is not agent-link's own, or nil. Codex follows links, its sign-in file's too
     /// when it saves one, so a link anywhere from agent-link's accounts folder down to that file could reach another
-    /// home's sign-in; and the folder's real place must be directly in `root`. A folder not there yet has no problem.
+    /// home's sign-in; a second name for its sign-in or config file (a hard link) shares it with another place too;
+    /// and the folder's real place must be directly in `root`. A folder not there yet has no problem.
     static func homeProblem(_ home: URL, root: URL) -> String? {
         let places = [(root.deletingLastPathComponent(), "agent-link's accounts folder is a link"),
                       (root, "agent-link's Codex accounts folder is a link"), (home, "it is a link"),
@@ -139,6 +148,11 @@ public enum Codex {
         for (place, why) in places
         where (try? place.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
             return why
+        }
+        for (file, why) in [("auth.json", "its sign-in file has another name elsewhere"),
+                            ("config.toml", "its config file has another name elsewhere")] {
+            let names = (try? FileManager.default.attributesOfItem(atPath: home.appendingPathComponent(file).path))?[.referenceCount]
+            if let names = names as? Int, names > 1 { return why }
         }
         let real = home.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path
         guard real == root.resolvingSymlinksInPath().standardizedFileURL.path else { return "it is not in agent-link's accounts folder" }

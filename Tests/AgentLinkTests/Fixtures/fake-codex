@@ -8,7 +8,8 @@ home change what Codex says: api-key signs it in with an API key, custom-provide
 refresh-fails makes a sign-in refresh fail as Codex does (account/read still gives the identity it had, and reading
 the limits is refused), bad-mcp-servers gives an MCP server table that is not a table, stall-initialize and
 stall-turn-start leave those requests unanswered, slow-initialize answers initialize after a second and
-slow-config-read config/read after a second. The home's config.toml gives config/read its top-level string settings
+slow-config-read config/read after a second, hold-refresh holds a refresh (account/read with refreshToken) until
+release-refresh appears in the home. The home's config.toml gives config/read its top-level string settings
 and its [profiles.NAME] sections' ones.
 
   --version          prints codex-cli 0.177.4; with old-version in the home, 0.170.0
@@ -244,6 +245,12 @@ for line in sys.stdin:
             time.sleep(1)
         reply({"config": config((params or {}).get("cwd")), "origins": {}, "layers": None})
     elif method == "account/read":
+        if (params or {}).get("refreshToken") and marked("hold-refresh"):
+            log("refresh-held")
+            for _ in range(500):
+                if marked("release-refresh"):
+                    break
+                time.sleep(0.02)
         if not signed_in():
             reply({"account": None, "requiresOpenaiAuth": True})
         elif marked("api-key"):

@@ -83,17 +83,19 @@ at the turn's end, with the conversation so far, and keeps its `sessionId`. The 
 and a `send` before it is refused with `busy`. The turn's `cut_off` with reason `limit` names that account in `movedTo`; without
 `movedTo` no other account could take it, and the session stays where it was. The turn that hit the limit is not
 run again: send it again to have it answered on the new account. The conversation reaches Claude Code as words
-before the next message, and Codex as earlier messages of its new thread (`thread/inject_items`).
+before the next message, and Codex as earlier messages of its new thread (`thread/inject_items`). It holds only
+turns the account's session took, with the steers it took: a turn stopped before its words were sent is not part
+of it. A session closed while it moves ends there, and the account it was moving to gets nothing.
 
 ### Codex sessions
 
 Each Codex session is one `codex app-server` (codex-cli 0.177.4 or later) over standard input and output, kept warm
 between turns, with one ephemeral thread: nothing of it is saved to disk. A request Codex leaves unanswered for a
 minute ends that app-server. Before anything reaches the account's service (its limits, its thread, each turn),
-the daemon checks with Codex's typed `account/read` and `config/read`, as read for the session's folder, that the
-account is signed in to a ChatGPT plan through OpenAI's own servers: a sign-in with an API key, or a config (or the
-profile it selects) naming another model provider, an `openai_base_url` or a `chatgpt_base_url`, is `not_plan`, and
-nothing is sent. So is a Codex below codex-cli 0.177.4, as `too_old`, before any app-server starts. It runs with no approvals asked
+the daemon checks with Codex's typed `config/read`, as read for the session's folder, then `account/read`, that the
+account is signed in to a ChatGPT plan through OpenAI's own servers: a config (or the profile it selects) naming
+another model provider, an `openai_base_url` or a `chatgpt_base_url` is `not_plan` before the account is read, since
+reading it can reach the ChatGPT address, and a sign-in with an API key is `not_plan` too; nothing is sent. So is a Codex below codex-cli 0.177.4, as `too_old`, before any app-server starts. It runs with no approvals asked
 (`approvalPolicy` `never`), a read-only sandbox and none of `OPENAI_API_KEY`, `CODEX_API_KEY` or the other variables
 that would make Codex use a key or sign-in other than the account's own. Every request Codex makes of the daemon,
 such as an approval to run a command, gets no.
@@ -121,26 +123,29 @@ shows only that one.
 A turn Codex refuses with its typed `unauthorized`, a sign-in it could not refresh, ends with `not_ready` and
 marks the account `signed_out` until it is signed in again: its sign-in file has a new date, or, for a sign-in kept
 with no file, Codex refreshes it when asked and then reads the account's limits, which needs the sign-in to work
-(Codex answers a failed refresh with the identity it had). A turn that started after the mark and completes ends it
-too. A refusal that comes after a new sign-in was saved marks nothing. No other failure marks it, whatever its words.
+(Codex answers a failed refresh with the identity it had). Only a refresh asked about the current mark ends it: a
+newer refusal while the refresh runs stands. A turn that started after the mark and completes ends it too. A refusal that comes after a new sign-in was saved marks nothing. No other failure marks it, whatever its words.
 
 ### Signing in an extra Codex account
 
 1. Send `connect` with `provider` `codex` and a new `account` name.
 2. The daemon makes a 0700 folder for the account, whose `config.toml` keeps its sign-in in a file there
    (`cli_auth_credentials_store = "file"`), and starts `codex app-server` with `CODEX_HOME` set to it.
-3. The daemon starts OpenAI's app-server sign-in (`account/login/start`, type `chatgpt`), and the call sends
+3. A folder whose config keeps the sign-in other than in a file there, or sends Codex's traffic other than to
+   OpenAI's own servers, is refused, and left as it was.
+4. The daemon starts OpenAI's app-server sign-in (`account/login/start`, type `chatgpt`), and the call sends
    `open_url` with its `url`: the client opens it in a browser. The daemon never opens one itself.
-4. The call ends with `done` once Codex reports the sign-in finished and the account signed in, or `error`.
+5. The call ends with `done` once Codex reports the sign-in finished and the account signed in, or `error`.
 
 A sign-in that does not finish follows the same rules for its folder as a Claude one, below; the folder is signed
 out with `codex logout` in it, and counts as signed out once its sign-in file is gone. `remove` of an extra Codex
 account does the same, then deletes its folder.
 
 An extra account's folder is `unsafe_home` when it, its sign-in file, its `config.toml`, or agent-link's accounts
-folders above it is a link (Codex follows links, its sign-in file's too when it saves one), when it is not directly
-in agent-link's Codex accounts folder, or when its config keeps the sign-in other than in a file there. No session
-opens or starts again on it, and `connect` and `remove` refuse it and leave it as it is.
+folders above it is a link (Codex follows links, its sign-in file's too when it saves one), when its sign-in file or
+`config.toml` has a second name elsewhere (a hard link), when it is not directly in agent-link's Codex accounts
+folder, or when its config keeps the sign-in other than in a file there. It is checked again before each turn. No
+session opens or runs a turn on it, and `connect` and `remove` refuse it and leave it as it is.
 
 An account named `codex` saved by a version before Codex accounts keeps its name and can be removed; Codex's own
 sign-in is listed as `codex` once it is.

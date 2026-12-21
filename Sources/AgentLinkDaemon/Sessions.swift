@@ -426,8 +426,16 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         var history: [HistoryEntry] = []
         /// The turn this session runs, from its send's start until its history is kept and any move is done.
         var turn: UUID?
-        /// That turn's steer words, each with its own id, kept with its user words.
-        var steers: [(id: UUID, text: String)] = []
+        /// That turn's steer words the account's session took, kept with its user words.
+        var steers: [String] = []
+        /// Steers of the turn still waiting for the account's session's answer; the turn's words are kept only
+        /// once none is, so each counts as it was answered, and none reaches a later turn.
+        var steering = 0
+        var steered: [CheckedContinuation<Void, Never>] = []
+        /// The account's session has ended the turn: no steer starts.
+        var ending = false
+        /// The move under way, ended by a close.
+        var moving: Task<String?, Never>?
         var closed = false
     }
 
@@ -470,6 +478,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         let id = self.id
         let touched = self.touched
         let seen = Guarded(Seen())
+        let took = Guarded(false)
         // done, or the error that ends the request instead, is held until the turn's words are kept and any move
         // is over, so the next send finds the session free; a limit's cut_off is held too, so it can name where
         // the session moved.
@@ -490,14 +499,22 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
             }
             if pass { emit(e) }
         }, accepted: {
+            took.with { $0 = true }
             touched(inner.account)
             accepted()
         })
         let result = seen.with { $0 }
-        // Only a turn that ran joins the conversation; a refused one does not.
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            state.with { s in
+                s.ending = true
+                if s.steering == 0 { c.resume() } else { s.steered.append(c) }
+            }
+        }
+        // Only a turn the account's session took joins the conversation; a refused one, or one stopped before its
+        // words were sent, does not.
         let history = state.with { s -> [HistoryEntry] in
-            if result.ended {
-                let words = ([text] + s.steers.map(\.text)).joined(separator: "\n")
+            if result.ended, took.with({ $0 }) {
+                let words = ([text] + s.steers).joined(separator: "\n")
                 s.history.append(HistoryEntry(role: .user, text: words))
                 if !result.reply.isEmpty { s.history.append(HistoryEntry(role: .assistant, text: result.reply)) }
             }
@@ -505,39 +522,57 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
             return s.history
         }
         var movedTo: String?
-        if result.limited, !state.with({ $0.closed }) {
-            movedTo = await move(inner.account, history) { [state] next in
-                state.with { s -> Bool in
-                    guard !s.closed, s.inner === inner else { return false }
-                    s.inner = next
-                    return true
+        if result.limited {
+            let move = self.move
+            // In a task of its own, so a close cancels it: nothing more starts for a closed session, and the account
+            // it was moving to gets no conversation.
+            let moving = Task { [state] in
+                await move(inner.account, history) { next in
+                    state.with { s -> Bool in
+                        guard !s.closed, s.inner === inner else { return false }
+                        s.inner = next
+                        return true
+                    }
                 }
             }
+            if !state.with({ s -> Bool in
+                if !s.closed { s.moving = moving }
+                return !s.closed
+            }) { moving.cancel() }
+            movedTo = await moving.value
             // The old account's session ends once the new one is in.
             if movedTo != nil { inner.close() }
         }
         state.with { s in
-            if s.turn == turn { s.turn = nil }
+            s.moving = nil
+            if s.turn == turn {
+                s.turn = nil
+                s.ending = false
+            }
         }
         if result.limited { emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "limit", movedTo: movedTo)) }
         if result.done { emit(Event(id: requestID, event: .done, sessionId: id)) }
         if let error = result.error { emit(error) }
     }
 
-    /// The words are kept with the turn before they are sent, so a turn that ends while the steer is answered
-    /// still keeps them; a steer the account's session refused is taken back if its turn's words are not kept yet.
+    /// The words join the turn's only once the account's session took them; the turn's words wait to be kept
+    /// until every steer of it has its answer.
     func steer(_ text: String) async -> Bool {
-        let steer = UUID()
-        guard let inner = state.with({ s -> AgentSession? in
-            guard !s.closed, s.turn != nil else { return nil }
-            s.steers.append((steer, text))
-            return s.inner
+        guard let (inner, turn) = state.with({ s -> (AgentSession, UUID)? in
+            guard !s.closed, !s.ending, let turn = s.turn else { return nil }
+            s.steering += 1
+            return (s.inner, turn)
         }) else { return false }
-        guard await inner.steer(text) else {
-            state.with { s in s.steers.removeAll { $0.id == steer } }
-            return false
+        let took = await inner.steer(text)
+        let waiting = state.with { s -> [CheckedContinuation<Void, Never>] in
+            if took, s.turn == turn { s.steers.append(text) }
+            s.steering -= 1
+            guard s.steering == 0 else { return [] }
+            defer { s.steered = [] }
+            return s.steered
         }
-        return true
+        for w in waiting { w.resume() }
+        return took
     }
 
     func stop() -> Bool { state.with { $0.inner }.stop() }
@@ -545,6 +580,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
     func beginClose() {
         state.with { s in
             s.closed = true
+            s.moving?.cancel()
             s.inner.beginClose()
         }
     }
@@ -552,6 +588,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
     func close() {
         let inner = state.with { s -> AgentSession in
             s.closed = true
+            s.moving?.cancel()
             return s.inner
         }
         inner.close()

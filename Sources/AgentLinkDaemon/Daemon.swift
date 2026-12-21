@@ -571,12 +571,16 @@ public final class Daemon: @unchecked Sendable {
         let status = await Codex.status(codex: found?.claude, home: home, root: accounts.codexRoot, path: found?.path,
                                         inherited: inherited, run: run, answerBound: codexAnswerBound,
                                         refresh: mark != nil && mark?.signInDate == nil)
-        guard let mark else { return status }
-        if mark.signInDate == nil, status == .ready {
-            state.with { s in if s.refused[account.name]?.id == mark.id { s.refused[account.name] = nil } }
-            return .ready
+        // Judged against the mark as it is now: one made while Codex was asked is newer than what it answered, and
+        // only a refresh of the mark it was asked about can end that mark.
+        return state.with { s -> CodexStatus in
+            guard let now = s.refused[account.name] else { return status }
+            if now.id == mark?.id, now.signInDate == nil, status == .ready {
+                s.refused[account.name] = nil
+                return .ready
+            }
+            return status == .ready || status == .signedOut ? .signInAgain : status
         }
-        return status == .ready || status == .signedOut ? .signInAgain : status
     }
 
     /// Marks the account to sign in again: Codex refused its sign-in and could not refresh it. `signInDate` is the
@@ -645,16 +649,24 @@ public final class Daemon: @unchecked Sendable {
             return true
         }
         if !kept { login.cancel() }
-        let unsafeStore = Guarded(false)
+        let refusal = Guarded<String?>(nil)
         // true or false as account/login/completed said; nil when it never said, as when the call was cancelled.
         let completed: Bool? = await withTaskCancellationHandler {
             do {
                 try await server.initialize()
                 // A config that keeps the sign-in other than in a file in this folder is refused before any sign-in
                 // starts: signing out is confirmed by that file being gone, and the folder must hold the whole sign-in.
-                let config = try await server.request("config/read", .object([:]))
-                guard config["config"]?["cli_auth_credentials_store"]?.string == "file" else {
-                    unsafeStore.with { $0 = true }
+                // So is one that sends the account's traffic other than to OpenAI, where signing in would go.
+                let config = Codex.Inspection(accountType: nil,
+                                              config: try await server.request("config/read", .object([:]))["config"]?.objectValue)
+                guard config.setting("cli_auth_credentials_store")?.string == "file" else {
+                    refusal.with { $0 = "\(name)'s Codex config keeps the sign-in other than in a file in its folder, "
+                                       + "so agent-link does not sign it in. Its folder is left as it was." }
+                    return false
+                }
+                guard config.throughOpenAI else {
+                    refusal.with { $0 = "\(name)'s Codex config sends its traffic other than to OpenAI's own servers, "
+                                       + "so agent-link does not sign it in. Its folder is left as it was." }
                     return false
                 }
                 let started = try await server.request("account/login/start", .object(["type": .string("chatgpt")]))
@@ -676,10 +688,9 @@ public final class Daemon: @unchecked Sendable {
         // Nothing below runs while the app-server can still write into the folder.
         server.stop()
         await server.wait()
-        if unsafeStore.with({ $0 }) {
+        if let refused = refusal.with({ $0 }) {
             if !existed { try? FileManager.default.removeItem(at: folder) }
-            return emit(.error(r.id, .refused, "\(name)'s Codex config keeps the sign-in other than in a file in its folder, "
-                               + "so agent-link does not sign it in. Its folder is left as it was."))
+            return emit(.error(r.id, .refused, refused))
         }
         var signedIn = false
         if completed == true {
@@ -1024,6 +1035,10 @@ public final class Daemon: @unchecked Sendable {
                     return .failure(OpenFailure(.failed, "\(name) has no room.", givesWay: true, ready: true))
                 case let refused as CodexServersRefused:
                     return .failure(OpenFailure(.badRequest, refused.description))
+                // A move a close cancelled: each of Codex's requests throws this once its caller is cancelled, so
+                // no status check starts another Codex for it.
+                case is CancellationError:
+                    return .failure(OpenFailure(.failed, "The call was cancelled."))
                 case let notReady as CodexNotReady:
                     let st = notReady.status
                     return .failure(OpenFailure(.notReady, st.setupLine(account: name) ?? st.wire, givesWay: true))

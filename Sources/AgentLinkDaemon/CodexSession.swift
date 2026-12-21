@@ -148,13 +148,13 @@ final class CodexSession: AgentSession, @unchecked Sendable {
                         closed ? "The session is closed." : "A turn is already running in this session."))
             return
         }
-        // An app-server that ended (or never readied a thread) is replaced, with a new thread, in a folder checked
-        // again first.
+        // The folder is checked again before each turn, as its files may have changed while Codex ran.
+        if homeProblem() != nil {
+            _ = state.with { $0.endTurn() }
+            return emit(.error(requestID, .notReady, CodexStatus.unsafeHome.setupLine(account: account)!))
+        }
+        // An app-server that ended (or never readied a thread) is replaced, with a new thread.
         if server.hasEnded || thread == nil {
-            if homeProblem() != nil {
-                _ = state.with { $0.endTurn() }
-                return emit(.error(requestID, .notReady, CodexStatus.unsafeHome.setupLine(account: account)!))
-            }
             let fresh = launch()
             let kept = state.with { s -> Bool in
                 guard !s.closed else { return false }
