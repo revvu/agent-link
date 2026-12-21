@@ -231,8 +231,12 @@ public final class Daemon: @unchecked Sendable {
             await connectClaude(name, owner: owner, r, emit)
             await gates.release(name)
         case Provider.api:
-            guard let base = r.baseURL, let url = URL(string: base), url.scheme == "https" || url.scheme == "http" else {
+            guard let base = r.baseURL, let url = URL(string: base), url.host != nil else {
                 return emit(.error(r.id, .badRequest, "connect api needs baseURL."))
+            }
+            guard OpenAIStyleClient.isSecure(url) else {
+                return emit(.error(r.id, .badRequest,
+                                   "baseURL must be https, or http only to this Mac (localhost, 127.0.0.1 or ::1)."))
             }
             guard let key = r.key, !key.isEmpty else { return emit(.error(r.id, .badRequest, "connect api needs key.")) }
             guard !signInRunning(name) else {
@@ -468,6 +472,11 @@ public final class Daemon: @unchecked Sendable {
         } else {
             guard let base = account.baseURL.flatMap(URL.init(string:)) else {
                 emit(.error(r.id, .failed, "\(name) has no base URL."))
+                return nil
+            }
+            // Also checked here, so an accounts file written by hand never sends the key in the clear.
+            guard OpenAIStyleClient.isSecure(base) else {
+                emit(.error(r.id, .refused, "\(name)'s base URL is not https; connect it again with an https address."))
                 return nil
             }
             let key: String?

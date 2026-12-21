@@ -63,6 +63,10 @@ The account is removed only once all of that is done: when Claude Code is missin
 signed in, the folder cannot be deleted or the key cannot be deleted, `remove` ends with `error`, the account stays
 listed, and `remove` can be sent again.
 
+An API account's `baseURL` must be `https`, or plain `http` only to this Mac (`localhost`, `127.0.0.1` or `::1`),
+so a key and prompts never cross a network unencrypted; any other address is `bad_request` at `connect`, and
+`refused` at `open` for an account saved before this rule.
+
 `connect` of an API account saves the key, then the account's `baseURL`; if the account cannot be saved, the old
 key is put back, so an account never pairs one server's address with another server's key.
 

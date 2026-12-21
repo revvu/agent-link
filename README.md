@@ -25,7 +25,7 @@ flowchart LR
   `agent-link remove <name>` signs that folder out and deletes it.
 - **API key**: `agent-link connect api <name> --base-url <url>` reads the key from standard input (typed without
   echo at a terminal) and keeps it in the login Keychain under service `agent-link`. Any OpenAI-style
-  chat/completions server works.
+  chat/completions server works over `https`; plain `http` is accepted only for a server on this Mac.
 
 Claude Code runs with its own tools off, no settings files, only the MCP servers the app names, no
 `ANTHROPIC_API_KEY` (the plan pays, never a key it finds), no thinking and no auto memory. Usage (five-hour and

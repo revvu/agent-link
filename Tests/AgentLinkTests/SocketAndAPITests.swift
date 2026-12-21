@@ -179,6 +179,19 @@ import Testing
         #expect(try await h.client.accounts().map(\.name) == ["default"])
     }
 
+    // Intent: require HTTPS except for connections within this Mac.
+    @Test func aRemotePlainHTTPServerIsRefusedAndNoKeyIsSaved() async throws {
+        let h = try Harness()
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "remote",
+                                                  provider: "api", baseURL: "http://api.example.com/v1", key: "sk-test-123")))
+        #expect(r.error?.code == "bad_request")
+        #expect(try h.keys.read("remote") == nil)
+        #expect(try await h.client.accounts().map(\.name) == ["default"])
+        _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "secure", provider: "api",
+                                               baseURL: "https://api.example.com/v1", key: "sk-test-456"))
+        #expect(try await h.client.accounts().map(\.name) == ["default", "secure"])
+    }
+
     // Review finding truncated-stream: a stream that stops with no finish_reason and no [DONE] is a reply cut
     // off, not a whole one.
     @Test func aStreamThatStopsEarlyIsCutOff() async throws {

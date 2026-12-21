@@ -6,6 +6,16 @@ import Foundation
 
 /// One client for one OpenAI-style server and model.
 public struct OpenAIStyleClient: Sendable {
+    /// Whether a key and prompts may go to `url`: https anywhere; plain http only to this Mac, where nothing
+    /// crosses a network.
+    public static func isSecure(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "https": return url.host != nil
+        case "http": return ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
+        default: return false
+        }
+    }
+
     public let baseURL: URL
     public let model: String
     /// The bearer token; nil for a local server.
