@@ -15,8 +15,8 @@ final class MemoryKeys: KeyStoring, @unchecked Sendable {
 }
 
 /// A daemon on a real socket in a fresh scratch home, with the stand-in claude, and a client connected to it.
-/// The environment Claude Code would inherit sets CLAUDE_CONFIG_DIR and ANTHROPIC_API_KEY on purpose: the adapter
-/// must take both away for the default account.
+/// The environment Claude Code would inherit sets CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN on
+/// purpose: the adapter must take them away for the default account.
 final class Harness {
     let home: URL
     let log: URL
@@ -34,6 +34,8 @@ final class Harness {
         env["CLAUDE_CONFIG_DIR"] = "/inherited/config/dir"
         env["ANTHROPIC_API_KEY"] = "sk-inherited"
         env["ANTHROPIC_AUTH_TOKEN"] = "inherited-token"
+        // Off in the inherited environment, so only the adapter can turn auto memory off.
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"
         env["FAKE_CLAUDE_LOG"] = log.path
         daemon = Daemon(home: home, claude: fakeClaude, keys: keys, interruptGrace: interruptGrace, environment: env)
         server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)

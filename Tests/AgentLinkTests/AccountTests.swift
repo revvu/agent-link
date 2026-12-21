@@ -5,7 +5,7 @@ import Testing
 // Accounts: connect, remove and accounts with a stand-in claude. Intent: each extra account
 // gets a 0700 folder and runs claude auth login with CLAUDE_CONFIG_DIR set; connect yields open_url, paste_code or
 // done). A mistake could sign an account out.
-@Suite(.serialized) struct AccountTests {
+@Suite(.serialized, .timeLimit(.minutes(1))) struct AccountTests {
     func mode(_ path: String) throws -> Int {
         try (FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber).intValue
     }

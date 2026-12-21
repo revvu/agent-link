@@ -34,7 +34,7 @@ func claudePids(marker: String) -> [String] {
         .split(separator: "\n").map(String.init)
 }
 
-@Suite(.serialized, .enabled(if: live)) struct LiveClaudeTests {
+@Suite(.serialized, .enabled(if: live), .timeLimit(.minutes(3))) struct LiveClaudeTests {
     let model = "claude-haiku-5-5"
 
     /// A daemon on a scratch home that finds claude through the login shell, as under launchd. The inherited
@@ -141,7 +141,7 @@ func claudePids(marker: String) -> [String] {
     }
 }
 
-@Suite(.serialized, .enabled(if: liveKeychain)) struct LiveKeychainTests {
+@Suite(.serialized, .enabled(if: liveKeychain), .timeLimit(.minutes(1))) struct LiveKeychainTests {
     @Test func anAPIKeyGoesThroughTheLoginKeychain() async throws {
         let stub = try APITests.Stub()
         let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-live-" + UUID().uuidString.prefix(6))

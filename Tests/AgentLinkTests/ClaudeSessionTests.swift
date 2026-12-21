@@ -6,7 +6,7 @@ import Testing
 // claude. Intent: the session calls (open, send, steer, stop, close, run; sessions warm between turns;
 // default account is the existing sign-in with no CLAUDE_CONFIG_DIR; CLAUDE_CODE_DISABLE_AUTO_MEMORY=1; usage only
 // from rate_limit_event).
-@Suite(.serialized) struct ClaudeSessionTests {
+@Suite(.serialized, .timeLimit(.minutes(1))) struct ClaudeSessionTests {
     @Test func runOnTheDefaultAccountUsesClaudeCodesOwnSignInAndNoKey() async throws {
         let h = try Harness()
         let (events, error) = await drain(h.client.run(model: "claude-haiku-5-5", text: "hello"))

@@ -6,7 +6,7 @@ import Testing
 
 // Intent: the socket is mode 0600, one JSON object per line; the API adapter is an
 // OpenAI-style chat client with keys in the login Keychain (here MemoryKeys stands in for it).
-@Suite(.serialized) struct SocketTests {
+@Suite(.serialized, .timeLimit(.minutes(1))) struct SocketTests {
     func mode(_ path: String) throws -> Int {
         try (FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber).intValue
     }
@@ -69,7 +69,7 @@ import Testing
     }
 }
 
-@Suite(.serialized) struct APITests {
+@Suite(.serialized, .timeLimit(.minutes(1))) struct APITests {
     /// The stub server on loopback, its port and its request log.
     final class Stub {
         let process = Process()
