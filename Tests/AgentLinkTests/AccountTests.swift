@@ -210,11 +210,12 @@ import Testing
         let folder = h.home.appendingPathComponent("accounts/claude/work")
         var it = other.call(Request(id: other.nextID(), call: .connect, account: "work", provider: "claude")).makeAsyncIterator()
         while let e = try await it.next(), e.event != .pasteCode {}
+        // The marker is cleared before browser-done is written, so the stand-in's own write is the one awaited.
+        let signedIn = folder.appendingPathComponent("signed-in").path
+        try? FileManager.default.removeItem(atPath: signedIn)
         for marker in markers + ["browser-done"] {
             try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
         }
-        let signedIn = folder.appendingPathComponent("signed-in").path
-        try? FileManager.default.removeItem(atPath: signedIn)
         for _ in 0..<250 where !FileManager.default.fileExists(atPath: signedIn) { try await Task.sleep(for: .milliseconds(20)) }
         #expect(FileManager.default.fileExists(atPath: signedIn))
         other.close()

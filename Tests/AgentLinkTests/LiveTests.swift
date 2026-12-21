@@ -104,13 +104,25 @@ func claudePids(marker: String) -> [String] {
 
 /// Starts a real sign-in, so it runs only on its own switch.
 @Suite(.serialized, .enabled(if: liveLogin), .timeLimit(.minutes(3))) struct LiveLoginTests {
-    func start() throws -> (SocketServer, AgentLinkClient, URL) { try LiveClaudeTests().start() }
-
     /// Up to the sign-in link only: the login is cancelled before any code, so no account is signed in and the
     /// default sign-in is untouched. The account list is read with usage, which reads only agent-link's own
     /// accounts file: accounts would ask Claude Code for the default sign-in's status.
     @Test func connectReachesTheSignInLinkAndCancellingLeavesNothing() async throws {
-        let (server, client, home) = try start()
+        // A cancelled login gives no exit status, so the daemon signs its new folder out before deleting it. The
+        // live check covers the real login up to its link only: auth logout and auth status answer from this
+        // stand-in, as a sign-out that succeeded, and the real claude runs only to be found and to start the login.
+        let cleanup = Guarded<[[String]]>([])
+        let run: ClaudeCode.Run = { executable, arguments, environment in
+            if arguments.starts(with: ["auth", "logout"]) || arguments.starts(with: ["auth", "status"]) {
+                cleanup.with { $0.append(arguments + [environment["CLAUDE_CONFIG_DIR"] ?? "no CLAUDE_CONFIG_DIR"]) }
+                return arguments[1] == "logout" ? (0, "") : (0, #"{"loggedIn": false}"#)
+            }
+            return await ClaudeCode.run(executable, arguments, environment)
+        }
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-live-" + UUID().uuidString.prefix(6))
+        let server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: Daemon(home: home, run: run))
+        try server.start()
+        let client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
         defer { server.stop(); try? FileManager.default.removeItem(at: home) }
         let before = try await client.usage().map(\.account)
         var events: [Event] = []
@@ -123,19 +135,29 @@ func claudePids(marker: String) -> [String] {
         let folder = home.appendingPathComponent("accounts/claude/e2e-probe")
         let mode = (try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber)?.intValue
         client.close()
-        try await Task.sleep(for: .seconds(2))
         let again = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
         defer { again.close() }
+        // The sign-in holds the account until its cleanup has ended; remove is busy until then, and the bound is
+        // past the 15-second limit each cleanup command has.
+        var removing = await drain(again.call(Request(id: again.nextID(), call: .remove, account: "e2e-probe")))
+        for _ in 0..<200 where removing.error?.code == "busy" {
+            try await Task.sleep(for: .milliseconds(200))
+            removing = await drain(again.call(Request(id: again.nextID(), call: .remove, account: "e2e-probe")))
+        }
         let after = try await again.usage().map(\.account)
         // The sign-in address's query holds a one-time state and challenge; only its start is kept.
         keep("connect", events.map { "\($0.event.rawValue) \($0.url.map { String($0.prefix(40)) + "…" } ?? "")" }
              + ["folder mode while waiting: \(mode.map { String($0, radix: 8) } ?? "none")",
                 "folder after cancel exists: \(FileManager.default.fileExists(atPath: folder.path))",
+                "cleanup commands answered by the stand-in: \(cleanup.with { $0.map { $0.prefix(2).joined(separator: " ") } })",
+                "remove after cleanup: \(removing.error?.code ?? "no error")",
                 "accounts before: \(before)",
                 "accounts after: \(after)"])
         #expect(events.map(\.event) == [.openURL, .pasteCode])
         #expect(events.first?.url?.hasPrefix("https://claude.com/") == true)
         #expect(mode == 0o700)
+        #expect(removing.error?.code == "unknown_account")
+        #expect(cleanup.with { $0 } == [["auth", "logout", folder.path]])
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         #expect(before == ["default"])
         #expect(after == before)
