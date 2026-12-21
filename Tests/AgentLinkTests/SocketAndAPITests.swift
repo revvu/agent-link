@@ -314,8 +314,13 @@ import Testing
         #expect(r.events.last?.event == .done)
         #expect(r.events.last?.message == "The old key could not be deleted; it stays in the login Keychain, unused, "
                 + "as service agent-link, account \(oldItem).")
-        #expect(try saved(h)["stub"]?.keyItem != oldItem)
+        let newItem = try #require(try saved(h)["stub"]?.keyItem)
+        #expect(newItem != oldItem)
         #expect(Set(h.keys.values) == ["sk-old", "sk-new"])
+        // A session opened after the replacement sends the new key, read through the item the account now names.
+        let id = try await h.client.open(model: "stub-model", account: "stub")
+        #expect(await drain(h.client.send(id, "hello")).error == nil)
+        #expect(stub.requests.map { $0["auth_sha256"] as? String } == [sha256("Bearer sk-new")])
     }
 
     // A send whose call was cancelled before its turn started sends nothing: the stop that cancelling brings
@@ -341,6 +346,14 @@ import Testing
         #expect(sent.with { $0.map(\.event) } == [.error])
         #expect(sent.with { $0.first?.message } == "The call was cancelled.")
         #expect(stub.requests.isEmpty)
+        // The session itself is untouched: the next send on it, not cancelled, answers as usual.
+        let next = Guarded<[Event]>([])
+        await h.daemon.handle(Request(id: "s2", call: .send, sessionId: id, text: "hello"), owner: owner) { e in
+            next.with { $0.append(e) }
+        }
+        #expect(next.with { $0.last?.event } == .done)
+        #expect(next.with { $0.contains { $0.event == .error } } == false)
+        #expect(stub.requests.count == 1)
         h.daemon.closeAll(owner: owner)
     }
 

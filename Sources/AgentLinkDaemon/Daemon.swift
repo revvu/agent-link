@@ -360,8 +360,6 @@ public final class Daemon: @unchecked Sendable {
         // The status is the process's own, read once it has ended, so nothing below runs while it can still write
         // into the folder. A cancelled call stops reading the steps early, even after Claude Code saved a sign-in.
         let code = await login.wait()
-        // Claude Code may have saved a sign-in if its login exited 0, or ended with no status after it got a code.
-        let mayBeSignedIn = code == 0 || (code == nil && login.codeSent)
         var signedIn = false
         if code == 0 {
             signedIn = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
@@ -372,10 +370,12 @@ public final class Daemon: @unchecked Sendable {
         guard signedIn, stillWanted else {
             let why = stillWanted ? "The sign-in for \(name) did not finish." : "The call was cancelled before \(name) was saved."
             // An account that was not there before is left as it was: not signed in, and with no folder unless one
-            // was there before. A login that may have signed in has its folder deleted only once signed out; when
-            // that is uncertain the folder stays, and connect then remove can still sign it out.
+            // was there before. A login with no exit status may have saved a sign-in, by a pasted code or in the
+            // browser alone, so a folder that was there before stays as it was. A login that exited 0, or a new
+            // folder after one with no status, is deleted only once signed out; when that is uncertain the folder
+            // stays, and connect then remove can still sign it out.
             if !known {
-                if mayBeSignedIn {
+                if code == 0 || (code == nil && !existed) {
                     if let failed = await signOut(folder: folder, found: found) {
                         return emit(.error(r.id, .failed, "\(why) \(name) may still be signed in (\(failed)): its folder "
                                            + "stays in \(folder.path); connect \(name) again, then remove it to sign it out."))

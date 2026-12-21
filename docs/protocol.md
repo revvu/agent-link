@@ -61,16 +61,16 @@ One `connect`, `remove` or `open` of an account runs at a time:
 4. When the call sends `paste_code`, send a second `connect` for the same account with `code`.
 5. The first call ends with `done` once Claude Code reports the account signed in, or `error` otherwise.
 
-A sign-in that does not finish leaves no account, and what happens to the folder depends on whether it could hold a
-sign-in. It could when the login exited successfully, or ended with no exit status (for example because the
-connection closed) after it was given a code; it could not when the login exited with a failure or never got a code.
+A sign-in that does not finish leaves no account. What happens to the folder depends on how the login ended: with
+success, with a failure, or with no exit status, as when the connection closed before it ended. A login with no exit
+status may have saved a sign-in, whether by a pasted code or in the browser alone.
 
 - An account already saved keeps its folder as it was.
-- Otherwise, a folder that could not hold a sign-in is deleted if this call made it, and left as it was if it was
-  there before.
-- Otherwise the daemon signs the folder out and deletes it, whether or not it was there before. When Claude Code
-  cannot confirm it signed out, the folder stays and the `error` names it: `connect` that account again, then
-  `remove` it.
+- After a failure, the folder is deleted if this call made it, and left as it was if it was there before.
+- With no exit status, a folder that was there before is left as it was.
+- Otherwise, after success or with no exit status in a folder this call made, the daemon signs the folder out and
+  deletes it. When Claude Code cannot confirm it signed out, the folder stays and the `error` names it: `connect`
+  that account again, then `remove` it.
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.

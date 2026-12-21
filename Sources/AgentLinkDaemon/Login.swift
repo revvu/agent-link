@@ -14,7 +14,6 @@ final class ClaudeLogin: @unchecked Sendable {
     /// What the login prints for the client; it ends when the output ends, or earlier when the call is cancelled.
     let steps: AsyncStream<Step>
     private let codes: AsyncStream<String>.Continuation
-    private let sent = Guarded(false)
     /// The login process; its value is the exit status, nil when it gave none (ended on a signal or never ran).
     private var task: Task<Int32?, Never>?
 
@@ -77,13 +76,7 @@ final class ClaudeLogin: @unchecked Sendable {
         return String(rest[..<end])
     }
 
-    func paste(_ code: String) {
-        sent.with { $0 = true }
-        codes.yield(code.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-
-    /// Whether a code was handed to the login, which could then have saved a sign-in.
-    var codeSent: Bool { sent.with { $0 } }
+    func paste(_ code: String) { codes.yield(code.trimmingCharacters(in: .whitespacesAndNewlines)) }
 
     func cancel() {
         codes.finish()

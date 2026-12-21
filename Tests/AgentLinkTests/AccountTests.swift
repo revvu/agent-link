@@ -203,32 +203,54 @@ import Testing
         #expect(try await h.client.usage().map(\.account) == ["default"])
     }
 
-    // A connection that goes after Claude Code saved the sign-in but before its login ended gives no exit status;
-    // the folder may be signed in, so it is signed out before it is deleted, and kept when that cannot be confirmed.
-    @Test func aDisconnectAfterTheSignInWasSavedKeepsAFolderItCannotSignOut() async throws {
-        let h = try Harness()
+    // Signs in in the stand-in's browser, with no code pasted, then closes the connection before the login ends,
+    // so the login gives no exit status. Returns once the sign-in holds the account no longer, with remove's answer.
+    private func disconnectAfterABrowserSignIn(_ h: Harness, markers: [String]) async throws -> AgentLinkError? {
         let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
         let folder = h.home.appendingPathComponent("accounts/claude/work")
         var it = other.call(Request(id: other.nextID(), call: .connect, account: "work", provider: "claude")).makeAsyncIterator()
         while let e = try await it.next(), e.event != .pasteCode {}
-        try "yes".write(to: folder.appendingPathComponent("keep-signed-in"), atomically: true, encoding: .utf8)
-        _ = try await other.collect(Request(id: other.nextID(), call: .connect, account: "work", provider: "claude",
-                                            code: "good-hang"))
+        for marker in markers + ["browser-done"] {
+            try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
+        }
         let signedIn = folder.appendingPathComponent("signed-in").path
+        try? FileManager.default.removeItem(atPath: signedIn)
         for _ in 0..<250 where !FileManager.default.fileExists(atPath: signedIn) { try await Task.sleep(for: .milliseconds(20)) }
         #expect(FileManager.default.fileExists(atPath: signedIn))
         other.close()
-        // The sign-in holds the account until its cleanup is over; then remove is no longer busy.
         var removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         for _ in 0..<250 where removing.error?.code == "busy" {
             try await Task.sleep(for: .milliseconds(20))
             removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
         }
-        #expect(removing.error?.code == "unknown_account")
+        return removing.error
+    }
+
+    // A login cut off after Claude Code saved a sign-in gives no exit status, whether the sign-in came by a pasted
+    // code or in the browser alone. A folder it made is signed out before it is deleted, and kept when that
+    // cannot be confirmed.
+    @Test func aDisconnectAfterTheSignInWasSavedKeepsAFolderItCannotSignOut() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        let removing = try await disconnectAfterABrowserSignIn(h, markers: ["keep-signed-in"])
+        #expect(removing?.code == "unknown_account")
         let logouts = h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }
         #expect(logouts.map { $0["config_dir"] as? String } == [folder.path])
-        #expect(FileManager.default.fileExists(atPath: signedIn))
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
         #expect(try await h.client.usage().map(\.account) == ["default"])
+    }
+
+    // The same cut-off login in a folder that was there before, such as one kept signed in by an earlier sign-in
+    // that could not be saved, leaves that folder as it was: not signed out and not deleted.
+    @Test func aDisconnectedSignInLeavesAFolderThatWasThereBefore() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "yes".write(to: folder.appendingPathComponent("signed-in"), atomically: true, encoding: .utf8)
+        let removing = try await disconnectAfterABrowserSignIn(h, markers: [])
+        #expect(removing?.code == "unknown_account")
+        #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
     }
 
     // A sign-in that fails in a folder that was there before leaves that folder as it was.

@@ -7,15 +7,16 @@ Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
                          account, when its folder holds signed-in; with status-fails in that folder it prints
                          nothing and exits 1, as a status that cannot be read
   auth login             prints the sign-in address and the code prompt as Claude Code 2.1.322 does, reads a code;
-                         the code good writes signed-in into CLAUDE_CONFIG_DIR and exits 0; good-hang writes it
-                         and then waits, as a login stopped just after saving; any other code exits 1
+                         the code good writes signed-in into CLAUDE_CONFIG_DIR and exits 0; any other code exits 1.
+                         A browser-done file put in that folder while it waits stands for a sign-in finished in the
+                         browser with no code: it writes signed-in and then waits, as a login stopped just after saving
   auth logout            removes signed-in from CLAUDE_CONFIG_DIR; with keep-signed-in in that folder it fails
                          and leaves the sign-in, as a logout that cannot reach the server would
   -p ... stream-json     answers each user line with a small stream. Words in the line steer it:
                          REPLAY:FILE writes FILE's recorded lines; SLOW sends one delta then waits for an interrupt
                          (IGNORE also ignores the interrupt); LIMIT ends on a rejected rate limit and an error result;
                          BROKEN ends on another error result; DIE exits with no result."""
-import json, os, signal, sys, threading, time
+import json, os, select, signal, sys, threading, time
 
 log_path = os.environ.get("FAKE_CLAUDE_LOG")
 config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -53,12 +54,16 @@ if args[:1] == ["auth"]:
         print("If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&state=test")
         sys.stdout.write("Paste code here if prompted > ")
         sys.stdout.flush()
+        browser = os.path.join(config_dir, "browser-done") if config_dir else None
+        while not select.select([sys.stdin], [], [], 0.02)[0]:
+            if browser and os.path.exists(browser):
+                open(marker, "w").write("yes")
+                time.sleep(60)
+                sys.exit(0)
         code = sys.stdin.readline().strip()
         log("code", code=code)
-        if code in ("good", "good-hang") and marker:
+        if code == "good" and marker:
             open(marker, "w").write("yes")
-            if code == "good-hang":
-                time.sleep(60)
             print("Login successful.")
             sys.exit(0)
         print("Login failed.")
