@@ -288,6 +288,21 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         #expect(h.codexLogged("request", method: "thread/start").count == 1)
     }
 
+    // Intent: a reading that says nothing of whether ordinary use is allowed, as the updates
+    // during a turn do, keeps the account's last status rather than turning a refusal into permission.
+    @Test func aReadingThatSaysNothingOfPermissionKeepsTheLastStatus() throws {
+        let recorded = try String(contentsOf: fixtures.appendingPathComponent("codex-rate-limits.json"), encoding: .utf8)
+        let snapshot = try #require(JSONValue.parse(recorded)?["rateLimits"])
+        #expect(Codex.usage(snapshot, ordinaryUsageAllowed: nil).status == nil)
+        #expect(Codex.usage(snapshot, ordinaryUsageAllowed: true).status == "allowed")
+        #expect(Codex.usage(snapshot, ordinaryUsageAllowed: false).status == "rejected")
+        let store = UsageStore(home: FileManager.default.temporaryDirectory.appendingPathComponent("al-" + UUID().uuidString.prefix(8)))
+        store.record(account: "work", provider: "codex", status: "rejected", fiveHour: nil, sevenDay: nil)
+        let sparse = Codex.usage(snapshot, ordinaryUsageAllowed: nil)
+        #expect(store.record(account: "work", provider: "codex", status: sparse.status, fiveHour: sparse.fiveHour,
+                             sevenDay: sparse.sevenDay).status == "rejected")
+    }
+
     // Intent: Codex's own tools are off; should one still start, the app sees it.
     @Test func aCodexToolThatStartsShowsAsAToolCallWithNothingOfWhatItDid() async throws {
         let h = try Harness()
