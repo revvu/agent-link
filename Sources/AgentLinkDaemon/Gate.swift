@@ -42,6 +42,9 @@ actor AccountGates {
         }
     }
 
+    /// How many calls wait for the account's lock.
+    func waiters(_ name: String) -> Int { waiting[name]?.count ?? 0 }
+
     /// A cancelled waiter leaves the queue; one already handed the lock is not in it and keeps the lock.
     private func drop(_ name: String, _ id: UUID) {
         guard let i = waiting[name]?.firstIndex(where: { $0.id == id }) else { return }

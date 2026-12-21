@@ -422,7 +422,7 @@ func codexSignInDate() -> Date? {
                          "config": .object(try Codex.configOverrides(mcpServers: nil, allowedTools: nil, effort: nil,
                                                                      configuredServers: configured))])
             },
-            status: { .ready }, signIn: { nil }, refused: { _ in }, recovered: {})
+            status: { .ready }, signIn: { nil }, refused: { _ in }, recovered: { _ in })
         defer { session.close() }
         try await session.start()
         let events = Guarded<[Event]>([])

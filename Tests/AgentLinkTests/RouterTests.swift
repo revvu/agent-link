@@ -59,6 +59,34 @@ import Testing
         #expect(Router.room(over, now: now) == 100)
     }
 
+    // Intent: a refusal ends only with a window that resets after it. A reset that came
+    // before the refusal, as a stale reading's can, leaves it in force; one after it ends it.
+    @Test func aRefusalEndsOnlyWithAWindowThatResetsAfterIt() {
+        let refusedAt = now.timeIntervalSince1970 - 60
+        let stale = Usage(account: "work", provider: "codex", status: "rejected",
+                          sevenDay: Window(usedPercent: 100, resetsAt: past), rejectedAt: refusedAt)
+        #expect(Router.room(stale, now: now) == 0)
+        #expect(Router.room(stale, now: now.addingTimeInterval(86400)) == 0)
+        let later = Usage(account: "work", provider: "codex", status: "rejected",
+                          sevenDay: Window(usedPercent: 100, resetsAt: ahead), rejectedAt: refusedAt)
+        #expect(Router.room(later, now: now) == 0)
+        #expect(Router.room(later, now: Date(timeIntervalSince1970: ahead + 1)) == 100)
+    }
+
+    // A reading that says no status keeps the refusal and when it was said; one that says another status ends both.
+    @Test func whenARefusalWasSaidOutlastsReadingsThatSayNoStatus() {
+        let store = UsageStore(home: FileManager.default.temporaryDirectory.appendingPathComponent("al-" + UUID().uuidString.prefix(8)))
+        let refused = now.addingTimeInterval(-60)
+        store.record(account: "work", provider: "codex", status: "rejected", fiveHour: nil, sevenDay: nil, at: refused)
+        let sparse = store.record(account: "work", provider: "codex", status: nil, fiveHour: nil,
+                                  sevenDay: Window(usedPercent: 100, resetsAt: past), at: now)
+        #expect(sparse.status == "rejected")
+        #expect(sparse.rejectedAt == refused.timeIntervalSince1970)
+        #expect(Router.room(sparse, now: now) == 0)
+        let allowed = store.record(account: "work", provider: "codex", status: "allowed", fiveHour: nil, sevenDay: nil, at: now)
+        #expect(allowed.rejectedAt == nil)
+    }
+
     @Test func theOrderIsMostRoomThenLeastRecentlyUsedThenName() {
         func used(_ percent: Double) -> Usage {
             Usage(account: "", provider: "codex", status: "allowed", sevenDay: Window(usedPercent: percent, resetsAt: ahead))
@@ -288,6 +316,78 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
             ((($0["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"]) as? String
         }
         #expect(!texts.contains("overlap"))
+    }
+
+    /// Holds `name`'s gate, runs `start` (a call that waits for that gate), and once it waits, runs `meanwhile`
+    /// before letting it go on.
+    func whileWaitingForTheGate(_ h: Harness, _ name: String, start: @escaping @Sendable () async -> (events: [Event], error: AgentLinkError?),
+                                meanwhile: () throws -> Void) async throws -> (events: [Event], error: AgentLinkError?) {
+        #expect(await h.daemon.gates.acquire(name))
+        let call = Task { await start() }
+        for _ in 0..<500 where await h.daemon.gates.waiters(name) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(await h.daemon.gates.waiters(name) == 1)
+        try meanwhile()
+        await h.daemon.gates.release(name)
+        return await call.value
+    }
+
+    func connectClaude(_ h: Harness, _ name: String) async throws {
+        var it = h.client.call(Request(id: h.client.nextID(), call: .connect, account: name, provider: "claude")).makeAsyncIterator()
+        while let e = try await it.next() {
+            if e.event == .pasteCode {
+                _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: name,
+                                                       provider: "claude", code: "good"))
+            }
+        }
+    }
+
+    // Intent: an account is judged as it is once the session holds its gate. One that ran
+    // out while the session waited for it gives way to a healthy sibling.
+    @Test func anAccountThatRanOutWhileTheSessionWaitedGivesWay() async throws {
+        let h = try Harness()
+        try await connectClaude(h, "work")
+        h.daemon.usage.record(account: "default", status: "allowed", fiveHour: Window(usedPercent: 50, resetsAt: Date().timeIntervalSince1970 + 3600),
+                              sevenDay: nil)
+        let client = h.client
+        let opened = try await whileWaitingForTheGate(h, "work", start: {
+            await drain(client.call(Request(id: client.nextID(), call: .open, model: "claude-haiku-5-5")))
+        }) {
+            h.daemon.usage.record(account: "work", status: "rejected",
+                                  fiveHour: Window(usedPercent: 100, resetsAt: Date().timeIntervalSince1970 + 3600), sevenDay: nil)
+        }
+        #expect(opened.events.first { $0.event == .opened }?.account == "default")
+    }
+
+    // Intent: the provider an open resolved is checked against the account as it is under
+    // its gate, so an account replaced meanwhile by one of another provider gets no session.
+    @Test func anAccountReplacedByAnotherProvidersWhileTheSessionWaitedIsRefused() async throws {
+        let h = try Harness()
+        try await connectClaude(h, "work")
+        try h.keys.add("sk-test", account: "work.key")
+        let client = h.client
+        let opened = try await whileWaitingForTheGate(h, "work", start: {
+            await drain(client.call(Request(id: client.nextID(), call: .open, account: "work", model: "claude-haiku-5-5")))
+        }) {
+            try #"[{"name": "work", "provider": "api", "baseURL": "https://api.example.com/v1", "keyItem": "work.key"}]"#
+                .write(to: h.home.appendingPathComponent("accounts.json"), atomically: true, encoding: .utf8)
+        }
+        #expect(opened.error == AgentLinkError(code: "bad_request", message: "work is a api account, not claude."))
+    }
+
+    // Intent: the tie goes to the account least recently used, from when its turn started,
+    // even before the turn says anything.
+    @Test func aTurnCountsAsUseFromItsStartNotItsFirstWords() async throws {
+        let h = try Harness()
+        _ = await connectCodex(h, "work")
+        let (id, account) = try await h.client.openSession(model: nil, provider: "codex")
+        #expect(account == "codex")
+        async let quiet = drain(h.client.send(id, "SLOW QUIET"))
+        #expect(await h.waitForCodex("request", method: "turn/start"))
+        // A steer is answered once Codex has the turn, so the turn has started; it still says nothing.
+        try await h.client.steer(id, "more")
+        #expect(try await open(h) == "work")
+        try await h.client.stop(id)
+        _ = await quiet
     }
 
     @Test func aSessionPinnedToAnAccountOfAnotherProviderIsRefused() async throws {

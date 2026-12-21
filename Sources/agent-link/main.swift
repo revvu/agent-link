@@ -134,7 +134,7 @@ struct Accounts: AsyncParsableCommand {
 struct Connect: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Add an account: claude <name> or codex <name> signs in a new account; api <name> saves a key.",
-        discussion: "The accounts named default and codex are Claude Code's and Codex's own sign-ins and are always there. For api, the key is read from standard input and kept in the login Keychain.")
+        discussion: "The accounts named default and codex are Claude Code's and Codex's own sign-ins and are always there, except that a Claude or API account named codex from an earlier version stands in place of Codex's own until it is removed. For api, the key is read from standard input and kept in the login Keychain.")
     @Argument(help: "claude, codex or api") var provider: String
     @Argument(help: "The account's name: lowercase letters, digits and hyphens.") var name: String
     @Option(name: .customLong("base-url"), help: "api: the OpenAI-style server, for example https://openrouter.ai/api/v1.")
@@ -269,12 +269,12 @@ struct Ask: AsyncParsableCommand {
             if json { printJSON(Event(id: "", event: .error, code: e.code, message: e.message)) }
             fail(e.message)
         }
-        // Claude and API accounts need a model and Codex has its own default; a named account's provider is the
-        // daemon's to say.
+        // Claude and API accounts need a model and Codex has its own default. A named account's provider is the
+        // daemon's to say: its usage list names every Claude and Codex account without checking any sign-in.
         var model = self.model
         if model == nil {
             var codex = provider == "codex"
-            if let account, let listed = try? await c.accounts().first(where: { $0.name == account }) {
+            if let account, let listed = try? await c.usage().first(where: { $0.account == account }) {
                 codex = listed.provider == "codex"
             }
             if !codex { model = "claude-opus-5-5" }

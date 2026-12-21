@@ -21,8 +21,10 @@ final class CodexSession: AgentSession, @unchecked Sendable {
     private let signIn: @Sendable () -> Date?
     /// Called when a turn was refused for a sign-in Codex could not refresh, with `signIn` from that turn's start.
     private let refused: @Sendable (Date?) -> Void
-    /// Called when a turn completed, which shows the sign-in works.
-    private let recovered: @Sendable () -> Void
+    /// Called when a turn completed, which shows the sign-in works, with when that turn started.
+    private let recovered: @Sendable (Date) -> Void
+    /// Why the account's folder is not agent-link's own, checked before any app-server starts in it; nil when fine.
+    private let homeProblem: @Sendable () -> String?
     /// How long a stop waits for the interrupted turn to end before the app-server is replaced.
     private let interruptGrace: Duration
     /// Earlier turns from another account, given to the first thread only.
@@ -60,7 +62,8 @@ final class CodexSession: AgentSession, @unchecked Sendable {
          history: [HistoryEntry] = [], interruptGrace: Duration = .seconds(3),
          launch: @escaping @Sendable () -> CodexAppServer, threadParams: @escaping @Sendable ([String]) throws -> JSONValue,
          status: @escaping @Sendable () async -> CodexStatus, signIn: @escaping @Sendable () -> Date?,
-         refused: @escaping @Sendable (Date?) -> Void, recovered: @escaping @Sendable () -> Void) {
+         refused: @escaping @Sendable (Date?) -> Void, recovered: @escaping @Sendable (Date) -> Void,
+         homeProblem: @escaping @Sendable () -> String? = { nil }) {
         self.id = id
         self.account = account
         self.folder = folder
@@ -75,6 +78,7 @@ final class CodexSession: AgentSession, @unchecked Sendable {
         self.signIn = signIn
         self.refused = refused
         self.recovered = recovered
+        self.homeProblem = homeProblem
         state = Guarded(State(server: launch()))
     }
 
@@ -96,6 +100,11 @@ final class CodexSession: AgentSession, @unchecked Sendable {
 
     private func prepare(_ server: CodexAppServer, requireRoom: Bool = false) async throws {
         try await server.initialize()
+        // Checked before anything else reaches the account's service.
+        let found = try await check(server)
+        guard let configured = found.configuredServers else {
+            throw CodexServersRefused("The account's Codex config names MCP servers agent-link cannot read, so it cannot turn them off.")
+        }
         // The account's limits as Codex reads them, so the router knows them before the first turn. A read Codex
         // cannot make leaves them unknown.
         if let read = try? await server.request("account/rateLimits/read", .null), let snapshot = read["rateLimits"] {
@@ -109,8 +118,6 @@ final class CodexSession: AgentSession, @unchecked Sendable {
            Router.room(reading) == 0 {
             throw CodexNoRoom()
         }
-        let found = try await check(server)
-        let configured = found.config?["mcp_servers"]?.objectValue.map { Array($0.keys) } ?? []
         let started = try await server.request("thread/start", try threadParams(configured))
         guard let thread = started["thread"]?["id"]?.string else {
             throw CodexRPCError(code: 0, message: "Codex started no thread.")
@@ -127,7 +134,7 @@ final class CodexSession: AgentSession, @unchecked Sendable {
         state.with { s in if s.server === server { s.thread = thread } }
     }
 
-    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async {
         // A caller already cancelled gets no turn: its stop may have come before there was a turn to stop.
         let begun = state.with { s -> (CodexAppServer, String?)? in
             guard !s.closed, s.turn == nil, !Task.isCancelled else { return nil }
@@ -141,8 +148,13 @@ final class CodexSession: AgentSession, @unchecked Sendable {
                         closed ? "The session is closed." : "A turn is already running in this session."))
             return
         }
-        // An app-server that ended (or never readied a thread) is replaced, with a new thread.
+        // An app-server that ended (or never readied a thread) is replaced, with a new thread, in a folder checked
+        // again first.
         if server.hasEnded || thread == nil {
+            if homeProblem() != nil {
+                _ = state.with { $0.endTurn() }
+                return emit(.error(requestID, .notReady, CodexStatus.unsafeHome.setupLine(account: account)!))
+            }
             let fresh = launch()
             let kept = state.with { s -> Bool in
                 guard !s.closed else { return false }
@@ -179,15 +191,18 @@ final class CodexSession: AgentSession, @unchecked Sendable {
             return emit(.error(requestID, .failed, "Codex has no thread for this session."))
         }
         let signedIn = signIn()
+        let startedAt = Date()
         let started: JSONValue
         do {
             _ = try await check(server)
+            // A stop during the check sends no prompt.
+            if state.with({ s in (s.turn?.stopping ?? false) || s.closed }) { throw CodexStoppedBeforeTurn() }
             started = try await server.request("turn/start", .object([
                 "threadId": .string(thread), "input": .array([Self.input(text)]),
             ]))
         } catch {
             // A Codex that did not answer may still start the turn: it is stopped, and replaced on the next send.
-            if !(error is CodexRPCError) && !(error is CodexNotReady) { server.stop() }
+            if !(error is CodexRPCError) && !(error is CodexNotReady) && !(error is CodexStoppedBeforeTurn) { server.stop() }
             let stopped = state.with { s -> Bool in
                 let t = s.endTurn()
                 return (t?.stopping ?? false) || s.closed
@@ -214,6 +229,7 @@ final class CodexSession: AgentSession, @unchecked Sendable {
             s.turn = t
             return t.stopping
         }
+        accepted()
         if interruptNow { interrupt() }
 
         var outcome: Codex.Outcome?
@@ -247,7 +263,7 @@ final class CodexSession: AgentSession, @unchecked Sendable {
         }
         switch outcome {
         case .completed:
-            recovered()
+            recovered(startedAt)
             end(stopped ? "stopped" : nil)
         case .interrupted: end(stopped ? "stopped" : "exited")
         case .noHeadroom:
@@ -388,6 +404,9 @@ struct CodexNotReady: Error, CustomStringConvertible {
     let status: CodexStatus
     var description: String { "Codex is not ready: \(status.wire)." }
 }
+
+/// A stop came before the turn was sent.
+struct CodexStoppedBeforeTurn: Error {}
 
 /// The account's fresh limits leave it no room.
 struct CodexNoRoom: Error, CustomStringConvertible {

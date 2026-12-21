@@ -13,8 +13,9 @@ public enum CodexStatus: Equatable, Sendable {
     case notFound, tooOld, signedOut
     /// Signed in, but its last turn was refused for a sign-in Codex could not refresh: it needs a fresh sign-in.
     case signInAgain
-    /// Signed in other than to a ChatGPT plan through OpenAI (an API key, or another model provider configured):
-    /// agent-link runs Codex only on the person's plan.
+    /// Signed in other than to a ChatGPT plan through OpenAI's own servers (an API key, another model provider or
+    /// another OpenAI or ChatGPT address configured, or a config Codex did not give): agent-link runs Codex only on
+    /// the person's plan.
     case notPlan
     /// An extra account's folder that agent-link cannot vouch for: a link, outside its accounts folder, or a config
     /// that keeps the sign-in other than in a file there. It is left as it is.
@@ -42,8 +43,10 @@ public enum CodexStatus: Equatable, Sendable {
         case .signedOut: return "Sign in with agent-link connect codex \(account)"
         case .signInAgain where account == Account.codexName: return "Sign in to Codex again"
         case .signInAgain: return "Sign in again with agent-link connect codex \(account)"
-        case .notPlan where account == Account.codexName: return "Sign in to Codex with ChatGPT; agent-link uses Codex only on a ChatGPT plan"
-        case .notPlan: return "Sign in again with agent-link connect codex \(account); agent-link uses Codex only on a ChatGPT plan"
+        case .notPlan where account == Account.codexName:
+            return "Sign in to Codex with ChatGPT and use OpenAI's own servers; agent-link uses Codex only on a ChatGPT plan"
+        case .notPlan:
+            return "Sign in again with agent-link connect codex \(account) and use OpenAI's own servers; agent-link uses Codex only on a ChatGPT plan"
         case .unsafeHome: return "\(account)'s folder is not one agent-link made; move it away by hand, then connect \(account) again"
         case .ready: return nil
         }
@@ -61,8 +64,8 @@ public enum Codex {
     static func status(codex: String?, home: URL?, root: URL, path: String? = nil, inherited: [String: String],
                        run: ClaudeCode.Run, answerBound: Duration, refresh: Bool = false) async -> CodexStatus {
         let env = environment(from: inherited, path: path, home: home)
-        guard let codex, let version = await run(codex, ["--version"], env), version.status == 0 else { return .notFound }
-        if isBelowMinimum(version.output) { return .tooOld }
+        if let problem = await versionProblem(codex: codex, environment: env, run: run) { return problem }
+        guard let codex else { return .notFound }
         if let home {
             if homeProblem(home, root: root) != nil { return .unsafeHome }
             guard (try? Folders.exists(home)) == true else { return .signedOut }
@@ -72,25 +75,49 @@ public enum Codex {
         defer { server.stop() }
         guard (try? await server.initialize()) != nil,
               let found = try? await inspect(server, cwd: nil, refresh: refresh) else { return .signedOut }
-        return found.status(extraHome: home != nil)
+        let status = found.status(extraHome: home != nil)
+        // Codex answers a refresh with the identity it already had, even when the refresh failed; reading the
+        // limits needs the sign-in to work, so only that read shows the refresh worked.
+        if refresh, status == .ready, (try? await server.request("account/rateLimits/read", .null)) == nil { return .signedOut }
+        return status
+    }
+
+    /// notFound with no `codex` or one that does not run, tooOld below `minimumVersion`, else nil.
+    static func versionProblem(codex: String?, environment env: [String: String], run: ClaudeCode.Run) async -> CodexStatus? {
+        guard let codex, let version = await run(codex, ["--version"], env), version.status == 0 else { return .notFound }
+        return isBelowMinimum(version.output) ? .tooOld : nil
     }
 
     /// What Codex says of an account, from typed fields only.
     struct Inspection {
         /// account/read's account.type: chatgpt, apiKey and so on; nil when signed out.
         let accountType: String?
-        /// config/read's model_provider; nil is OpenAI.
-        let modelProvider: String?
-        /// config/read's cli_auth_credentials_store.
-        let credentialStore: String?
-        /// config/read's config, for its MCP servers.
-        let config: JSONValue?
+        /// config/read's config; nil when Codex gave none.
+        let config: [String: JSONValue]?
+
+        /// Settings that send Codex's model or account traffic somewhere: the provider (nil is OpenAI), and the
+        /// addresses Codex's built-in OpenAI provider and its ChatGPT sign-in use when set.
+        static let destinations = ["model_provider", "openai_base_url", "chatgpt_base_url"]
+
+        /// A setting as the thread uses it: the selected profile's own value first, as Codex reads profiles.
+        func setting(_ key: String) -> JSONValue? {
+            let chosen = config?["profile"]?.string.flatMap { config?["profiles"]?[$0]?[key] }
+            return [chosen, config?[key]].compactMap { $0 }.first { $0 != .null }
+        }
 
         func status(extraHome: Bool) -> CodexStatus {
-            if extraHome, credentialStore != "file" { return .unsafeHome }
+            if extraHome, setting("cli_auth_credentials_store")?.string != "file" { return .unsafeHome }
             guard let accountType else { return .signedOut }
-            guard accountType == "chatgpt", modelProvider == nil || modelProvider == "openai" else { return .notPlan }
+            let provider = setting("model_provider")
+            guard accountType == "chatgpt", config != nil, provider == nil || provider?.string == "openai",
+                  setting("openai_base_url") == nil, setting("chatgpt_base_url") == nil else { return .notPlan }
             return .ready
+        }
+
+        /// The names of the MCP servers the config names; nil when it names them in a form that cannot be read.
+        var configuredServers: [String]? {
+            guard let servers = config?["mcp_servers"], servers != .null else { return [] }
+            return servers.objectValue.map { Array($0.keys) }
         }
     }
 
@@ -98,16 +125,20 @@ public enum Codex {
     static func inspect(_ server: CodexAppServer, cwd: URL?, refresh: Bool = false) async throws -> Inspection {
         let read = try await server.request("config/read", .object(cwd.map { ["cwd": .string($0.path)] } ?? [:]))
         let account = try await server.request("account/read", .object(["refreshToken": .bool(refresh)]))
-        let config = read["config"]
-        return Inspection(accountType: account["account"]?["type"]?.string, modelProvider: config?["model_provider"]?.string,
-                          credentialStore: config?["cli_auth_credentials_store"]?.string, config: config)
+        return Inspection(accountType: account["account"]?["type"]?.string, config: read["config"]?.objectValue)
     }
 
-    /// Why an extra account's folder is not agent-link's own, or nil: a link (which could point at another home),
-    /// or a folder whose real place is not directly in `root`. A folder not there yet has no problem.
+    /// Why an extra account's folder is not agent-link's own, or nil. Codex follows links, its sign-in file's too
+    /// when it saves one, so a link anywhere from agent-link's accounts folder down to that file could reach another
+    /// home's sign-in; and the folder's real place must be directly in `root`. A folder not there yet has no problem.
     static func homeProblem(_ home: URL, root: URL) -> String? {
-        if let values = try? home.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
-            return "it is a link"
+        let places = [(root.deletingLastPathComponent(), "agent-link's accounts folder is a link"),
+                      (root, "agent-link's Codex accounts folder is a link"), (home, "it is a link"),
+                      (home.appendingPathComponent("auth.json"), "its sign-in file is a link"),
+                      (home.appendingPathComponent("config.toml"), "its config file is a link")]
+        for (place, why) in places
+        where (try? place.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+            return why
         }
         let real = home.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path
         guard real == root.resolvingSymlinksInPath().standardizedFileURL.path else { return "it is not in agent-link's accounts folder" }
@@ -180,14 +211,22 @@ public enum Codex {
     /// Claude Code's mcpServers form into Codex's mcp_servers form, with only `allowedTools` enabled when given and
     /// every call approved up front; and every MCP server the account's own config names turned off. Override keys
     /// are dotted paths, so only these leaves change and the rest of the account's config stays as it is.
-    /// An app's server named as one the account's config already names is refused: overrides merge into that
-    /// server's settings, so its other settings (environment, headers) would go with the app's.
+    /// Refused: an app's server named as one the account's config already names, since overrides merge into that
+    /// server's settings and its other settings (environment, headers) would go with the app's; and any server
+    /// name a dotted path cannot hold, since Codex splits the path at every dot and the override would reach
+    /// another server, or none.
     static func configOverrides(mcpServers: [String: JSONValue]?, allowedTools: [String]?, effort: String?,
                                 configuredServers: [String]) throws -> [String: JSONValue] {
         var config = toolsOff
         let servers = mcpServers ?? [:]
         if let clash = configuredServers.filter({ servers[$0] != nil }).sorted().first {
-            throw CodexServerClash(name: clash)
+            throw CodexServersRefused("The account's Codex config already has an MCP server named \(clash); give the app's server another name.")
+        }
+        if let bad = servers.keys.filter({ !isPlainName($0) }).sorted().first {
+            throw CodexServersRefused("Codex cannot take an MCP server named \(bad); use letters, digits, - and _ only.")
+        }
+        if let bad = configuredServers.filter({ !isPlainName($0) }).sorted().first {
+            throw CodexServersRefused("The account's Codex config has an MCP server named \(bad), which agent-link cannot turn off; rename it there.")
         }
         for (name, value) in servers {
             config["mcp_servers.\(name)"] = .object(mcpServer(value, name: name, allowedTools: allowedTools))
@@ -197,6 +236,11 @@ public enum Codex {
         }
         if let effort { config["model_reasoning_effort"] = .string(effort) }
         return config
+    }
+
+    /// A name a dotted override path holds as one key.
+    static func isPlainName(_ name: String) -> Bool {
+        !name.isEmpty && name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }
     }
 
     /// One MCP server in Codex's form. stdio: command, args, env, cwd; streamable HTTP: url and http_headers.
@@ -358,12 +402,10 @@ struct CodexTimedOut: Error, CustomStringConvertible {
     var description: String { "Codex did not answer \(method) in time." }
 }
 
-/// An app's MCP server has the name of one the account's own Codex config names.
-struct CodexServerClash: Error, CustomStringConvertible {
-    let name: String
-    var description: String {
-        "The account's Codex config already has an MCP server named \(name); give the app's server another name."
-    }
+/// The MCP servers cannot be set up as the session needs: only the app's on, and only with their own settings.
+struct CodexServersRefused: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
 }
 
 /// One running `codex app-server`: requests out and their answers back by id, its notifications as a stream, and a

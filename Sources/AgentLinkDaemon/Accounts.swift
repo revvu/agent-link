@@ -168,14 +168,15 @@ public final class UsageStore: @unchecked Sendable {
         byAccount = Dictionary(saved.map { ($0.account, $0) }, uniquingKeysWith: { $1 })
     }
 
-    /// Records one reading: a rate_limit_event, or Codex's rate limits. A window the reading left out keeps its last
-    /// value.
+    /// Records one reading: a rate_limit_event, or Codex's rate limits. A window or status the reading left out keeps
+    /// its last value; a rejected status keeps when it was said.
     @discardableResult
     public func record(account: String, provider: String = Provider.claude, status: String?, fiveHour: Window?,
                        sevenDay: Window?, at: Date = Date()) -> Usage {
         lock.withLock {
             var u = byAccount[account].flatMap { $0.provider == provider ? $0 : nil } ?? Usage(account: account, provider: provider)
             u.status = status ?? u.status
+            if let status { u.rejectedAt = status == "rejected" ? at.timeIntervalSince1970 : nil }
             u.fiveHour = fiveHour ?? u.fiveHour
             u.sevenDay = sevenDay ?? u.sevenDay
             u.readAt = at.timeIntervalSince1970

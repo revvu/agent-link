@@ -119,6 +119,19 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex", mcpServers: clash,
                                                   cwd: project.path)))
         #expect(r.error?.code == "bad_request")
+        // Names a dotted override path cannot hold, the app's or configured, and servers named in a form that cannot
+        // be read: refused, as they cannot be set up or turned off.
+        let dotted: [String: JSONValue] = ["team.tools": .object(["command": .string("/bin/app")])]
+        let supplied = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex", mcpServers: dotted)))
+        #expect(supplied.error?.code == "bad_request")
+        try #"{"team.tools": {"command": "/bin/team"}}"#
+            .write(to: h.codexHome.appendingPathComponent("mcp-servers.json"), atomically: true, encoding: .utf8)
+        let configured = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex")))
+        #expect(configured.error?.code == "bad_request")
+        try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("mcp-servers.json"))
+        try mark(h, "bad-mcp-servers")
+        let unreadable = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex")))
+        #expect(unreadable.error?.code == "bad_request")
         #expect(h.codexLogged("request", method: "thread/start").count == starts)
     }
 
@@ -274,7 +287,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         let id = try await h.client.open(model: nil, provider: "codex")
         func codex() async throws -> AccountInfo? { try await h.client.accounts().first { $0.name == "codex" } }
         let notPlan = AccountInfo(name: "codex", provider: "codex", status: "not_plan",
-                                  setup: "Sign in to Codex with ChatGPT; agent-link uses Codex only on a ChatGPT plan")
+                                  setup: "Sign in to Codex with ChatGPT and use OpenAI's own servers; agent-link uses Codex only on a ChatGPT plan")
         try mark(h, "api-key")
         let turn = await drain(h.client.send(id, "one"))
         #expect(turn.error == AgentLinkError(code: "not_ready", message: notPlan.setup!))
@@ -286,6 +299,43 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         let opened = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex")))
         #expect(opened.error == AgentLinkError(code: "not_ready", message: notPlan.setup!))
         #expect(h.codexLogged("request", method: "thread/start").count == 1)
+        // OpenAI's provider sent to another address, set outright or by the profile in use; nothing reaches the
+        // account's service, its limits included.
+        try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("custom-provider"))
+        let limitsRead = h.codexLogged("request", method: "account/rateLimits/read").count
+        for config in ["openai_base_url = \"https://proxy.example.com/v1\"\n",
+                       "profile = \"work\"\n[profiles.work]\nchatgpt_base_url = \"https://proxy.example.com/backend-api/\"\n"] {
+            try config.write(to: h.codexHome.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+            #expect(try await codex() == notPlan)
+            let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex")))
+            #expect(r.error == AgentLinkError(code: "not_ready", message: notPlan.setup!))
+        }
+        #expect(h.codexLogged("request", method: "thread/start").count == 1)
+        #expect(h.codexLogged("request", method: "account/rateLimits/read").count == limitsRead)
+    }
+
+    // Intent: Codex runs only from the version this adapter was built against, however the
+    // session is opened.
+    @Test func aCodexTooOldStartsNoSession() async throws {
+        let h = try Harness()
+        try mark(h, "old-version")
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, provider: "codex")))
+        #expect(r.error == AgentLinkError(code: "not_ready", message: "Update Codex"))
+        #expect(h.codexLogged("launch").isEmpty)
+    }
+
+    // Intent: a stop that comes before the prompt is sent sends no prompt.
+    @Test func aStopWhileTheAccountIsCheckedSendsNoPrompt() async throws {
+        let h = try Harness()
+        let id = try await h.client.open(model: nil, provider: "codex")
+        try mark(h, "slow-config-read")
+        async let turn = drain(h.client.send(id, "one"))
+        #expect(await h.waitForCodex("config-read-delayed"))
+        try await h.client.stop(id)
+        let stopped = await turn
+        #expect(stopped.events.map(\.event) == [.cutOff, .done])
+        #expect(stopped.events.first?.reason == "stopped")
+        #expect(h.codexLogged("request", method: "turn/start").isEmpty)
     }
 
     // Intent: a reading that says nothing of whether ordinary use is allowed, as the updates
@@ -483,6 +533,55 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         #expect(FileManager.default.fileExists(atPath: elsewhere.appendingPathComponent("auth.json").path))
         #expect(h.codexLogged("logout").isEmpty)
         #expect(h.codexLogged("request", method: "thread/start").allSatisfy { $0["codex_home"] is NSNull })
+        // An account's sign-in file that is a link to another home's, which Codex would follow when it saves.
+        _ = await connectCodex(h, "team")
+        let team = h.home.appendingPathComponent("accounts/codex/team")
+        try FileManager.default.removeItem(at: team.appendingPathComponent("auth.json"))
+        try FileManager.default.createSymbolicLink(at: team.appendingPathComponent("auth.json"),
+                                                   withDestinationURL: elsewhere.appendingPathComponent("auth.json"))
+        try await unsafe("team")
+        #expect(try String(contentsOf: elsewhere.appendingPathComponent("auth.json"), encoding: .utf8) == "{}")
+        #expect(h.codexLogged("logout").isEmpty)
+    }
+
+    // Intent: a session's Codex starts again only in a folder that is still the account's own.
+    @Test func aSessionWhoseFolderBecameUnsafeStartsNoNewCodex() async throws {
+        let h = try Harness()
+        _ = await connectCodex(h, "work")
+        let id = try await h.client.open(model: nil, account: "work")
+        _ = await drain(h.client.send(id, "DIE"))
+        let launches = h.codexLogged("launch").count
+        let elsewhere = h.home.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: elsewhere.appendingPathComponent("auth.json"))
+        let auth = h.home.appendingPathComponent("accounts/codex/work/auth.json")
+        try FileManager.default.removeItem(at: auth)
+        try FileManager.default.createSymbolicLink(at: auth, withDestinationURL: elsewhere.appendingPathComponent("auth.json"))
+        let after = await drain(h.client.send(id, "after"))
+        #expect(after.error == AgentLinkError(code: "not_ready", message: CodexStatus.unsafeHome.setupLine(account: "work")!))
+        #expect(h.codexLogged("launch").count == launches)
+    }
+
+    // Intent: agent-link's accounts folder linked elsewhere is not its own either. Its accounts
+    // are refused, no account is made there, and what it links to is left as it is.
+    @Test func aLinkedAccountsFolderIsNotUsed() async throws {
+        let h = try Harness()
+        let outside = h.home.appendingPathComponent("outside")
+        let team = outside.appendingPathComponent("team")
+        try FileManager.default.createDirectory(at: team, withIntermediateDirectories: true)
+        try Codex.accountConfig.write(to: team.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        try Data("{}".utf8).write(to: team.appendingPathComponent("auth.json"))
+        try FileManager.default.createDirectory(at: h.home.appendingPathComponent("accounts"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: h.home.appendingPathComponent("accounts/codex"), withDestinationURL: outside)
+        try AccountStore(home: h.home).add(Account(name: "team", provider: "codex"))
+        #expect(try await h.client.accounts().first { $0.name == "team" }?.status == "unsafe_home")
+        #expect(try await h.client.openSession(model: nil, account: "team").account == "codex")
+        #expect(await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "team"))).error?.code == "failed")
+        #expect(await connectCodex(h, "new").error?.code == "refused")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path) == ["team"])
+        #expect(FileManager.default.fileExists(atPath: team.appendingPathComponent("auth.json").path))
+        #expect(h.codexLogged("logout").isEmpty)
+        #expect(h.codexLogged("request", method: "account/login/start").isEmpty)
     }
 
     // Intent: an account named codex saved before Codex accounts existed keeps working and
@@ -532,6 +631,20 @@ func threadStart(_ h: Harness) -> [String: Any]? {
             (($0["params"] as? [String: Any])?["refreshToken"] as? Bool) == true
         }.count == refreshes.count + 1)
         #expect(h.codexLogged("request", method: "account/read").count > asked)
+    }
+
+    // Intent: a refusal stands until the sign-in is shown to work again. A turn that started
+    // before the refusal and completed after it shows nothing of the sign-in since.
+    @Test func aTurnStartedBeforeARefusalDoesNotEndIt() async throws {
+        let h = try Harness()
+        let older = try await h.client.open(model: nil, provider: "codex")
+        let newer = try await h.client.open(model: nil, provider: "codex")
+        async let running = drain(h.client.send(older, "SLOW"))
+        #expect(await h.waitForCodex("request", method: "turn/start"))
+        _ = await drain(h.client.send(newer, "UNAUTH"))
+        try await h.client.steer(older, "more")
+        #expect(await running.events.last?.event == .done)
+        #expect(try await h.client.accounts().first { $0.name == "codex" }?.setup == "Sign in to Codex again")
     }
 
     // Intent: a refusal that comes after a new sign-in was saved is for the old sign-in,

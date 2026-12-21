@@ -5,22 +5,25 @@ Every launch, request and answer is logged as one JSON line to $FAKE_CODEX_LOG.
 The account's home is CODEX_HOME, or $FAKE_CODEX_DEFAULT_HOME when it is unset (the account named codex). A home is
 signed in when it holds auth.json, or keyring-signed-in (a sign-in kept in the Keychain, with no file). Files in the
 home change what Codex says: api-key signs it in with an API key, custom-provider configures another model provider,
-refresh-fails makes a sign-in refresh fail, stall-initialize and stall-turn-start leave those requests unanswered,
-slow-initialize answers initialize after a second.
+refresh-fails makes a sign-in refresh fail as Codex does (account/read still gives the identity it had, and reading
+the limits is refused), bad-mcp-servers gives an MCP server table that is not a table, stall-initialize and
+stall-turn-start leave those requests unanswered, slow-initialize answers initialize after a second and
+slow-config-read config/read after a second. The home's config.toml gives config/read its top-level string settings
+and its [profiles.NAME] sections' ones.
 
-  --version          prints codex-cli 0.177.4
+  --version          prints codex-cli 0.177.4; with old-version in the home, 0.170.0
   login status       exits 0 when signed in, else prints Not logged in and exits 1
   logout             removes auth.json and exits 0; with keep-signed-in in the home it fails and leaves it
   app-server         the JSON-RPC methods agent-link uses, answered as codex-cli 0.177.4 shapes them:
                      initialize, config/read (mcp_servers from the home's mcp-servers.json and the cwd's
-                     project-mcp-servers.json; cli_auth_credentials_store from the home's config.toml), account/read,
+                     project-mcp-servers.json; the rest from the home's config.toml), account/read,
                      account/rateLimits/read (the home's rate-limits.json, else the recorded reading), thread/start
                      (logs the MCP servers the thread gets once its config overrides apply), thread/inject_items,
                      turn/start, turn/steer, turn/interrupt, account/login/start (account/login/completed follows
                      when browser-done, or browser-fails, appears in the home).
                      Words in a turn steer it: REPLAY:FILE writes FILE's recorded notifications with this thread's
                      and turn's ids; SLOW sends one delta, then waits for an interrupt or a steer (IGNORE ignores the
-                     interrupt); LIMIT ends failed with usageLimitExceeded; UNAUTH with unauthorized; OVERLOAD with
+                     interrupt); QUIET sends no words and takes steers without ending the turn; LIMIT ends failed with usageLimitExceeded; UNAUTH with unauthorized; OVERLOAD with
                      serverOverloaded, in UNAUTH's words, so only the typed field tells them apart; ASK asks to
                      run a command and logs the answer it got; RUN starts a commandExecution item; SIGNIN saves the
                      sign-in file anew (a new sign-in) before the turn ends; DIE exits."""
@@ -45,7 +48,7 @@ def log(event, **more):
 
 args = sys.argv[1:]
 if args[:1] == ["--version"]:
-    print("codex-cli 0.177.4")
+    print("codex-cli 0.170.0" if marked("old-version") else "codex-cli 0.177.4")
     sys.exit(0)
 if args[:2] == ["login", "status"]:
     log("login-status")
@@ -121,11 +124,12 @@ def run_turn(turn_id, text):
         for line in open(newest[7:]):
             out(json.loads(line.replace("THREAD", thread_id).replace("TURN", turn_id)))
         return
-    delta(turn_id, "Reply to: ")
+    if "QUIET" not in newest:
+        delta(turn_id, "Reply to: ")
     if "SLOW" in newest:
         deadline = time.time() + 30
         while time.time() < deadline:
-            if turn["steered"].is_set():
+            if turn["steered"].is_set() and "QUIET" not in newest:
                 delta(turn_id, "Steered: " + " ".join(turn["steers"]) + ".")
                 complete(turn_id, "completed")
                 return
@@ -166,15 +170,21 @@ def config(cwd):
     for path in [os.path.join(home, "mcp-servers.json")] + ([os.path.join(cwd, "project-mcp-servers.json")] if cwd else []):
         if os.path.exists(path):
             servers.update(json.load(open(path)))
-    store = None
+    settings = {}
+    table = settings
     toml = os.path.join(home, "config.toml")
     if os.path.exists(toml):
         for line in open(toml):
+            line = line.strip()
+            if line.startswith("[profiles.") and line.endswith("]"):
+                table = settings.setdefault("profiles", {}).setdefault(line[10:-1], {})
+                continue
             key, _, value = line.partition("=")
-            if key.strip() == "cli_auth_credentials_store":
-                store = value.strip().strip('"')
-    return {"mcp_servers": servers, "model_provider": "other" if marked("custom-provider") else None,
-            "cli_auth_credentials_store": store}
+            if value:
+                table[key.strip()] = value.strip().strip('"')
+    if marked("custom-provider"):
+        settings["model_provider"] = "other"
+    return {**settings, "mcp_servers": "unreadable" if marked("bad-mcp-servers") else servers}
 
 def effective_servers(servers, overrides):
     """Applies dotted config overrides to the MCP servers, merging into a server's settings as Codex does."""
@@ -229,11 +239,12 @@ for line in sys.stdin:
             time.sleep(1)
         reply({"userAgent": "fake", "codexHome": home, "platformFamily": "unix", "platformOs": "macos"})
     elif method == "config/read":
+        if marked("slow-config-read"):
+            log("config-read-delayed")
+            time.sleep(1)
         reply({"config": config((params or {}).get("cwd")), "origins": {}, "layers": None})
     elif method == "account/read":
-        if (params or {}).get("refreshToken") and marked("refresh-fails"):
-            reply({"account": None, "requiresOpenaiAuth": True})
-        elif not signed_in():
+        if not signed_in():
             reply({"account": None, "requiresOpenaiAuth": True})
         elif marked("api-key"):
             reply({"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
@@ -241,7 +252,7 @@ for line in sys.stdin:
             reply({"account": {"type": "chatgpt", "email": "person@example.com", "planType": "pro"},
                    "requiresOpenaiAuth": True})
     elif method == "account/rateLimits/read":
-        if signed_in():
+        if signed_in() and not marked("refresh-fails"):
             reply(rate_limits())
         else:
             refuse(-32600, "codex account authentication required to read rate limits")

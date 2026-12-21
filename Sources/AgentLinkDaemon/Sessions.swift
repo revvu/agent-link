@@ -9,7 +9,8 @@ protocol AgentSession: AnyObject, Sendable {
     var id: String { get }
     var account: String { get }
     /// One turn: streams text, tool_call, usage and cut_off events for `requestID`, then done (or error).
-    func send(_ text: String, requestID: String, emit: @escaping Emit) async
+    /// `accepted` is called once if the turn reaches the agent, never for a turn refused before it.
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async
     /// Redirects the running turn; false when no turn runs.
     func steer(_ text: String) async -> Bool
     /// Stops the running turn; false when no turn runs.
@@ -19,6 +20,12 @@ protocol AgentSession: AnyObject, Sendable {
     func beginClose()
     /// Ends the session and what it runs; begins closing first if that has not happened.
     func close()
+}
+
+extension AgentSession {
+    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+        await send(text, requestID: requestID, emit: emit, accepted: {})
+    }
 }
 
 /// A session on Claude Code: one warm `claude -p` process, kept between turns, replaced only when it ends.
@@ -77,7 +84,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         case end(stopped: Bool)
     }
 
-    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async {
         // The prompt is queued under the lock, so a stop that finds this turn finds its prompt already ahead of
         // the interrupt it sends.
         // A caller already cancelled gets no turn: its stop may have come before there was a turn to stop.
@@ -96,6 +103,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                         closed ? "The session is closed." : "A turn is already running in this session."))
             return
         }
+        accepted()
         var limited = false
         while true {
             var result: String?? = .none
@@ -274,7 +282,7 @@ final class APISession: AgentSession, @unchecked Sendable {
 
     private enum Next { case again, end(stopped: Bool) }
 
-    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async {
         // A caller already cancelled gets no turn: its stop may have come before there was a turn to stop.
         let ok = state.with { s -> Bool in
             guard !s.closed, !s.running, !Task.isCancelled else { return false }
@@ -289,6 +297,7 @@ final class APISession: AgentSession, @unchecked Sendable {
             emit(.error(requestID, .busy, "A turn is already running in this session, or it is closed."))
             return
         }
+        accepted()
         let client = self.client
         let id = self.id
         while true {
@@ -436,7 +445,6 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
 
     private struct Seen {
         var reply = ""
-        var started = false
         var limited = false
         var ended = false
         var done = false
@@ -444,7 +452,7 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         var error: Event?
     }
 
-    func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+    func send(_ text: String, requestID: String, emit: @escaping Emit, accepted: @escaping @Sendable () -> Void) async {
         // The turn is this session's from here to its done, a move included: a second send meanwhile is refused,
         // and never reaches the account's session the move replaces.
         let turn = UUID()
@@ -465,26 +473,26 @@ final class RoutedSession: AgentSession, @unchecked Sendable {
         // done, or the error that ends the request instead, is held until the turn's words are kept and any move
         // is over, so the next send finds the session free; a limit's cut_off is held too, so it can name where
         // the session moved.
-        await inner.send(text, requestID: requestID) { event in
+        // Only a turn the account's session took counts as its use, from when it took it.
+        await inner.send(text, requestID: requestID, emit: { event in
             var e = event
             if e.sessionId != nil { e.sessionId = id }
-            let (pass, first) = seen.with { s -> (Bool, Bool) in
-                let first = !s.started && e.event != .error
-                if first { s.started = true }
+            let pass = seen.with { s -> Bool in
                 switch e.event {
                 case .text: s.reply += e.text ?? ""
-                case .cutOff where e.reason == "limit": s.limited = true; s.ended = true; return (false, first)
+                case .cutOff where e.reason == "limit": s.limited = true; s.ended = true; return false
                 case .cutOff: s.ended = true
-                case .done: s.ended = true; s.done = true; return (false, first)
-                case .error: s.error = e; return (false, first)
+                case .done: s.ended = true; s.done = true; return false
+                case .error: s.error = e; return false
                 default: break
                 }
-                return (true, first)
+                return true
             }
-            // Only a turn the account's session took counts as its use.
-            if first { touched(inner.account) }
             if pass { emit(e) }
-        }
+        }, accepted: {
+            touched(inner.account)
+            accepted()
+        })
         let result = seen.with { $0 }
         // Only a turn that ran joins the conversation; a refused one does not.
         let history = state.with { s -> [HistoryEntry] in

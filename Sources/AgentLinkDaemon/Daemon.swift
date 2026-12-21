@@ -35,9 +35,11 @@ public final class Daemon: @unchecked Sendable {
     }
 
     /// A Codex account whose turn was refused for a sign-in Codex could not refresh, with the date its sign-in file
-    /// had then: a sign-in saved since (a new date) ends the mark.
+    /// had then: a sign-in saved since (a new date) ends the mark. `at` is when it was marked: only a turn started
+    /// after it shows the sign-in works again.
     private struct Refused {
         let signInDate: Date?
+        let at = Date()
         let id = UUID()
     }
 
@@ -65,7 +67,7 @@ public final class Daemon: @unchecked Sendable {
     }
 
     private let state = Guarded(State())
-    private let gates = AccountGates()
+    let gates = AccountGates()
 
     /// `claude` and `codex` nil ask the login shell once where Claude Code and Codex are. `environment` is what
     /// each agent inherits before the adapter's own changes.
@@ -505,6 +507,7 @@ public final class Daemon: @unchecked Sendable {
             do { try usage.forget(name) } catch {
                 return emit(.error(r.id, .failed, "\(name) is signed out, but its usage could not be cleared: \(error)"))
             }
+            state.with { _ = $0.lastUsed.removeValue(forKey: name) }
         } else if account.provider == Provider.codex {
             // Only ever with the account's own folder: a logout without CODEX_HOME would sign out ~/.codex.
             guard let folder = accounts.codexHome(for: account), AccountStore.validName(name) else {
@@ -586,6 +589,11 @@ public final class Daemon: @unchecked Sendable {
         state.with { _ = $0.refused.removeValue(forKey: name) }
     }
 
+    /// A turn that started at `startedAt` completed: the sign-in worked then, which ends a mark made before it.
+    private func turnCompleted(_ name: String, startedAt: Date) {
+        state.with { s in if let mark = s.refused[name], mark.at < startedAt { s.refused[name] = nil } }
+    }
+
     /// Signs an extra Codex account in through OpenAI's app-server sign-in (account/login/start, type chatgpt) in a
     /// folder of its own whose config keeps the sign-in in a file there. Called holding the account's gate. What
     /// happens to the folder after a sign-in that did not finish follows Claude's rules (docs/protocol.md).
@@ -613,7 +621,7 @@ public final class Daemon: @unchecked Sendable {
         do { existed = try Folders.exists(folder) } catch {
             return emit(.error(r.id, .failed, "Could not check the account's folder: \(error)"))
         }
-        if existed, let why = Codex.homeProblem(folder, root: accounts.codexRoot) {
+        if let why = Codex.homeProblem(folder, root: accounts.codexRoot) {
             return emit(.error(r.id, .refused, "\(name)'s folder is not used: \(why). It is left as it is."))
         }
         do {
@@ -642,8 +650,8 @@ public final class Daemon: @unchecked Sendable {
         let completed: Bool? = await withTaskCancellationHandler {
             do {
                 try await server.initialize()
-                // A config that keeps the sign-in elsewhere (the Keychain, which every account's would share) is
-                // refused before any sign-in starts.
+                // A config that keeps the sign-in other than in a file in this folder is refused before any sign-in
+                // starts: signing out is confirmed by that file being gone, and the folder must hold the whole sign-in.
                 let config = try await server.request("config/read", .object([:]))
                 guard config["config"]?["cli_auth_credentials_store"]?.string == "file" else {
                     unsafeStore.with { $0 = true }
@@ -796,16 +804,15 @@ public final class Daemon: @unchecked Sendable {
             return opened(await openOn(order.first?.name ?? Account.defaultName, provider: provider, r, owner: owner,
                                        id: id, requireRoom: false))
         }
-        // Each healthy account in turn, checked again under its gate with its limits as they are now; one busy,
-        // newly without room or no longer ready gives way to the next.
+        // Each account in turn, judged under its gate as it is then (ready, with room, its Codex limits read fresh);
+        // one busy, gone, not ready or without room gives way to the next.
         var firstReady: String?
         for account in order {
-            let (ready, room) = await health(account)
-            guard ready else { continue }
-            if firstReady == nil { firstReady = account.name }
-            guard room else { continue }
             let result = await openOn(account.name, provider: provider, r, owner: owner, id: id, requireRoom: true)
-            if case .failure(let f) = result, f.givesWay { continue }
+            if case .failure(let f) = result, f.givesWay {
+                if f.ready, firstReady == nil { firstReady = account.name }
+                continue
+            }
             return opened(result)
         }
         // None healthy: the first ready account, else the first in order, whose session says what is wrong.
@@ -844,6 +851,7 @@ public final class Daemon: @unchecked Sendable {
         if account.provider != Provider.codex, (r.model ?? "").isEmpty {
             return .failure(OpenFailure(.badRequest, "\(r.call.rawValue) needs model."))
         }
+        if requireRoom, let refusal = await unhealthy(account) { return .failure(refusal) }
         let made = await makeSession(account, r, history: [], requireRoom: requireRoom)
         guard case .success(let inner) = made else { return made }
         let session: AgentSession
@@ -881,26 +889,30 @@ public final class Daemon: @unchecked Sendable {
         return names.compactMap { name in mine.first { $0.name == name } }
     }
 
-    /// Whether an account is ready, and whether its last reading leaves it room.
-    private func health(_ account: Account) async -> (ready: Bool, room: Bool) {
+    /// Why a routed account cannot take a session now (not ready, or its last reading leaves no room), as a
+    /// failure that gives way; nil when it can. Called holding the account's gate.
+    private func unhealthy(_ account: Account) async -> OpenFailure? {
         let ready = account.provider == Provider.codex ? await codexStatus(account) == .ready
                                                        : await claudeStatus(account) == .ready
-        let reading = usage.usage(for: [account]).first
-        return (ready, Router.room(reading) > 0)
+        guard ready else { return OpenFailure(.notReady, "\(account.name) is not ready.", givesWay: true) }
+        guard Router.room(usage.usage(for: [account]).first) > 0 else {
+            return OpenFailure(.failed, "\(account.name) has no room.", givesWay: true, ready: true)
+        }
+        return nil
     }
 
     /// Moves a routed session to another healthy account of its provider with its conversation, at the end of a turn
-    /// that ended on the provider's limit. Each healthy account is tried in the router's order; the new account's
-    /// session is made, its limits read fresh, and installed holding that account's gate, so a removal of it either
+    /// that ended on the provider's limit. Each account is tried in the router's order; holding its gate, it is
+    /// judged as it is then, its session made with its limits read fresh, and installed, so a removal of it either
     /// ends the moved session or comes after. The account moved to, or nil.
     private func move(_ r: Request, provider: String, from: String, history: [HistoryEntry],
                       install: @escaping @Sendable (AgentSession) -> Bool) async -> String? {
         guard let all = try? accounts.list() else { return nil }
         for candidate in order(provider, pinned: nil, excluding: from, among: all) {
-            let (ready, room) = await health(candidate)
-            guard ready, room, await gates.acquire(candidate.name) else { continue }
+            guard await gates.acquire(candidate.name) else { continue }
             var made: AgentSession?
             if !Task.isCancelled, let account = try? accounts.find(candidate.name), account.provider == provider,
+               await unhealthy(account) == nil,
                case .success(let next) = await makeSession(account, r, history: history, requireRoom: true) {
                 made = next
             }
@@ -919,8 +931,10 @@ public final class Daemon: @unchecked Sendable {
         let message: String
         /// The account cannot take the session now (busy, gone, not ready, no room), so the next one is tried.
         let givesWay: Bool
-        init(_ code: ErrorCode, _ message: String, givesWay: Bool = false) {
-            self.code = code; self.message = message; self.givesWay = givesWay
+        /// It gave way only for want of room: it is ready, and takes the session when none has room.
+        let ready: Bool
+        init(_ code: ErrorCode, _ message: String, givesWay: Bool = false, ready: Bool = false) {
+            self.code = code; self.message = message; self.givesWay = givesWay; self.ready = ready
         }
     }
 
@@ -971,11 +985,16 @@ public final class Daemon: @unchecked Sendable {
                 return .failure(OpenFailure(.notReady, CodexStatus.notFound.setupLine(account: name)!))
             }
             let codexHome = accounts.codexHome(for: account)
-            if let codexHome, let why = Codex.homeProblem(codexHome, root: accounts.codexRoot) {
+            let root = accounts.codexRoot
+            if let codexHome, let why = Codex.homeProblem(codexHome, root: root) {
                 if owns { try? FileManager.default.removeItem(at: folder) }
                 return .failure(OpenFailure(.notReady, "\(name)'s folder is not used: \(why).", givesWay: true))
             }
             let env = Codex.environment(from: inherited, path: codex.path, home: codexHome)
+            if let problem = await Codex.versionProblem(codex: codex.claude, environment: env, run: run) {
+                if owns { try? FileManager.default.removeItem(at: folder) }
+                return .failure(OpenFailure(.notReady, problem.setupLine(account: name)!, givesWay: true))
+            }
             var base: [String: JSONValue] = [
                 "cwd": .string(folder.path), "approvalPolicy": .string("never"), "sandbox": .string("read-only"),
                 "ephemeral": .bool(true),
@@ -996,14 +1015,15 @@ public final class Daemon: @unchecked Sendable {
                 status: { [weak self] in await self?.codexStatus(account) ?? .notFound },
                 signIn: { [weak self] in self?.signInDate(codexHome) },
                 refused: { [weak self] date in self?.markRefused(account, signInDate: date) },
-                recovered: { [weak self] in self?.clearRefused(name) })
+                recovered: { [weak self] startedAt in self?.turnCompleted(name, startedAt: startedAt) },
+                homeProblem: { codexHome.flatMap { Codex.homeProblem($0, root: root) } })
             do { try await session.start(requireRoom: requireRoom) } catch {
                 session.close()
                 switch error {
                 case is CodexNoRoom:
-                    return .failure(OpenFailure(.failed, "\(name) has no room.", givesWay: true))
-                case let clash as CodexServerClash:
-                    return .failure(OpenFailure(.badRequest, clash.description))
+                    return .failure(OpenFailure(.failed, "\(name) has no room.", givesWay: true, ready: true))
+                case let refused as CodexServersRefused:
+                    return .failure(OpenFailure(.badRequest, refused.description))
                 case let notReady as CodexNotReady:
                     let st = notReady.status
                     return .failure(OpenFailure(.notReady, st.setupLine(account: name) ?? st.wire, givesWay: true))

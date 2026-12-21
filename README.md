@@ -25,7 +25,8 @@ flowchart LR
   `claude auth login` with `CLAUDE_CONFIG_DIR` set to it. Open the address it prints and paste the code back.
   `agent-link remove <name>` signs that folder out and deletes it.
 - **Codex, codex**: Codex's own sign-in in `~/.codex`, as `codex` uses it in a terminal. agent-link never signs it in
-  or out.
+  or out. A Claude or API account named `codex` from an earlier version keeps the name until it is removed; Codex's
+  own sign-in is listed as `codex` after that.
 - **Codex, extra**: `agent-link connect codex <name>` makes a private folder for the account, whose config keeps its
   sign-in in a file there, and signs it in through Codex's app-server sign-in. Open the address it prints.
   `agent-link remove <name>` signs that folder out and deletes it.
@@ -37,8 +38,8 @@ Claude Code runs with its own tools off, no settings files, only the MCP servers
 `ANTHROPIC_API_KEY` (the plan pays, never a key it finds), no thinking and no auto memory. Usage (five-hour and
 seven-day percent used) comes only from Claude Code's own `rate_limit_event` lines; agent-link never reads a token.
 Codex runs the same way: its own tools off, only the app's MCP servers, no `OPENAI_API_KEY`, and usage from its own
-rate-limit readings. It runs only on a ChatGPT plan through OpenAI: an account signed in with an API key, or set to
-another model provider, is refused. Codex still reads the `AGENTS.md` in the account's Codex home.
+rate-limit readings. It runs only on a ChatGPT plan through OpenAI's own servers: an account signed in with an API
+key, or set to another model provider or another OpenAI or ChatGPT address, is refused. Codex still reads the `AGENTS.md` in the account's Codex home.
 
 When a session opens without an account named, agent-link picks the provider's account with the most room left,
 counting an account with no reading as having room, then the one used longest ago. A named account wins while it

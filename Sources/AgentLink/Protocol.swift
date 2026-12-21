@@ -140,11 +140,13 @@ public struct Usage: Codable, Equatable, Sendable {
     public var sevenDay: Window?
     /// Unix seconds when these were read.
     public var readAt: Double?
+    /// Unix seconds when the provider last said rejected; nil once it says otherwise.
+    public var rejectedAt: Double?
 
     public init(account: String, provider: String, status: String? = nil, fiveHour: Window? = nil,
-                sevenDay: Window? = nil, readAt: Double? = nil) {
+                sevenDay: Window? = nil, readAt: Double? = nil, rejectedAt: Double? = nil) {
         self.account = account; self.provider = provider; self.status = status; self.fiveHour = fiveHour
-        self.sevenDay = sevenDay; self.readAt = readAt
+        self.sevenDay = sevenDay; self.readAt = readAt; self.rejectedAt = rejectedAt
     }
 }
 
