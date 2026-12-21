@@ -108,8 +108,9 @@ func claudePids(marker: String) -> [String] {
     /// default sign-in is untouched. The account list is read with usage, which reads only agent-link's own
     /// accounts file: accounts would ask Claude Code for the default sign-in's status.
     @Test func connectReachesTheSignInLinkAndCancellingLeavesNothing() async throws {
-        // A cancelled login gives no exit status, so the daemon signs its new folder out before deleting it. The
-        // live check covers the real login up to its link only: auth logout and auth status answer from this
+        // Whether the daemon signs the new folder out depends on how the cancelled login ends: with a failed exit
+        // status the folder could hold no sign-in and is deleted at once; with none it is signed out first. The
+        // live check covers the real login up to its link only, so auth logout and auth status answer from this
         // stand-in, as a sign-out that succeeded, and the real claude runs only to be found and to start the login.
         let cleanup = Guarded<[[String]]>([])
         let run: ClaudeCode.Run = { executable, arguments, environment in
@@ -157,7 +158,8 @@ func claudePids(marker: String) -> [String] {
         #expect(events.first?.url?.hasPrefix("https://claude.com/") == true)
         #expect(mode == 0o700)
         #expect(removing.error?.code == "unknown_account")
-        #expect(cleanup.with { $0 } == [["auth", "logout", folder.path]])
+        // Any cleanup ran on the stand-in and named only this probe's folder.
+        #expect(cleanup.with { $0 }.allSatisfy { $0.count == 3 && $0.last == folder.path })
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         #expect(before == ["default"])
         #expect(after == before)
