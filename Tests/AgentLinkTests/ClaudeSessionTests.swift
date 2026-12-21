@@ -22,7 +22,9 @@ import Testing
         #expect(launch["auto_memory_off"] as? String == "1")
         // run closes its session: its claude is stopped and its folder removed.
         #expect(await h.waitFor("ended"))
+        // The stand-in logs its end as it is stopped, before close goes on to remove the folder.
         let cwd = try #require(launch["cwd"] as? String)
+        for _ in 0..<250 where FileManager.default.fileExists(atPath: cwd) { try await Task.sleep(for: .milliseconds(20)) }
         #expect(!FileManager.default.fileExists(atPath: cwd))
     }
 
@@ -144,7 +146,8 @@ import Testing
     // A recorded Claude Code turn (Haiku 5.5 calling an MCP tool, then answering), replayed whole.
     @Test func aRecordedTurnYieldsItsToolCallItsTextAndItsUsage() async throws {
         let h = try Harness()
-        #expect(try await h.client.usage() == [Usage(account: "default", provider: "claude")])
+        #expect(try await h.client.usage() == [Usage(account: "default", provider: "claude"),
+                                               Usage(account: "codex", provider: "codex")])
         let id = try await h.client.open(model: "claude-haiku-5-5")
         let replay = fixtures.appendingPathComponent("claude-haiku-tool-turn.jsonl").path
         let turn = await drain(h.client.send(id, "REPLAY:" + replay))
