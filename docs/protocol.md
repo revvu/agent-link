@@ -19,9 +19,13 @@ session of their own connection; another connection's session is `unknown_sessio
 started a sign-in can send its `code`. When a connection closes, its sessions close, its running calls stop and its
 sign-ins are cancelled, including any still starting at that moment.
 
-One `connect`, `remove` or `open` of an account runs at a time. A `connect` of a Claude account is `busy` while a
-sign-in, `remove` or `open` of that account runs, and a `remove` or `open` is `busy` while its sign-in runs; other
-calls on one account wait their turn.
+One `connect`, `remove` or `open` of an account runs at a time:
+
+- Starting a Claude sign-in (`connect` with `provider` `claude` and no `code`) is `busy` while anything else of that
+  account runs: a sign-in, an API `connect`, a `remove` or an `open`. It never waits.
+- An API `connect`, a `remove` or an `open` is `busy` while a Claude sign-in of that account runs, and otherwise
+  waits for the one running before it.
+- Sending a sign-in's `code` is never `busy`: it goes to the sign-in this connection started, or is `bad_request`.
 
 | call | fields | events before `done` |
 | --- | --- | --- |
@@ -55,10 +59,18 @@ calls on one account wait their turn.
 2. The daemon makes a 0700 folder for the account and runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to it.
 3. The call sends `open_url` with `url`: the client opens it in a browser. The daemon never opens one itself.
 4. When the call sends `paste_code`, send a second `connect` for the same account with `code`.
-5. The first call ends with `done` once Claude Code reports the account signed in, or `error` otherwise. A sign-in
-   that does not finish leaves no account. Its folder is deleted when this call made it and it is not signed in.
-   A folder that was there before is left as it was. When the login ended but Claude Code cannot confirm the
-   folder signed out, it stays too, and the `error` names it: `connect` that account again, then `remove` it.
+5. The first call ends with `done` once Claude Code reports the account signed in, or `error` otherwise.
+
+A sign-in that does not finish leaves no account, and what happens to the folder depends on whether it could hold a
+sign-in. It could when the login exited successfully, or ended with no exit status (for example because the
+connection closed) after it was given a code; it could not when the login exited with a failure or never got a code.
+
+- An account already saved keeps its folder as it was.
+- Otherwise, a folder that could not hold a sign-in is deleted if this call made it, and left as it was if it was
+  there before.
+- Otherwise the daemon signs the folder out and deletes it, whether or not it was there before. When Claude Code
+  cannot confirm it signed out, the folder stays and the `error` names it: `connect` that account again, then
+  `remove` it.
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.
@@ -77,7 +89,7 @@ account never pairs one server's address with another server's key, even when th
 part way, and two agent-link homes with an account of the same name keep separate keys.
 
 A new Claude account that signs in but cannot be saved is signed out again and its folder deleted. If it cannot be
-signed out for certain, the folder stays and the `error` says so, as above.
+signed out for certain, the folder stays and the `error` says so.
 
 When a replaced key's old item cannot be deleted, `connect` still ends with `done`, and that `done` carries a
 `message` naming the unused item (service `agent-link` and its account name, never the key) so it can be deleted
@@ -112,7 +124,8 @@ example while it is locked); `setup` says what to do when not ready.
 ### Error codes
 
 `bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code is missing, too old or signed out; the
-message is the setup line), `no_key`, `busy` (a turn is already running, or the account is being signed in), `no_turn` (steer with no turn running),
+message is the setup line), `no_key`, `busy` (a turn is already running in the session, or the account is busy as described under the calls),
+`no_turn` (steer with no turn running),
 `refused`, `failed`. A client that cannot reach the socket reports `not_running`.
 
 ## Example

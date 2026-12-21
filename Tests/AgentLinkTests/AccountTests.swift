@@ -203,6 +203,34 @@ import Testing
         #expect(try await h.client.usage().map(\.account) == ["default"])
     }
 
+    // A connection that goes after Claude Code saved the sign-in but before its login ended gives no exit status;
+    // the folder may be signed in, so it is signed out before it is deleted, and kept when that cannot be confirmed.
+    @Test func aDisconnectAfterTheSignInWasSavedKeepsAFolderItCannotSignOut() async throws {
+        let h = try Harness()
+        let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        var it = other.call(Request(id: other.nextID(), call: .connect, account: "work", provider: "claude")).makeAsyncIterator()
+        while let e = try await it.next(), e.event != .pasteCode {}
+        try "yes".write(to: folder.appendingPathComponent("keep-signed-in"), atomically: true, encoding: .utf8)
+        _ = try await other.collect(Request(id: other.nextID(), call: .connect, account: "work", provider: "claude",
+                                            code: "good-hang"))
+        let signedIn = folder.appendingPathComponent("signed-in").path
+        for _ in 0..<250 where !FileManager.default.fileExists(atPath: signedIn) { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(FileManager.default.fileExists(atPath: signedIn))
+        other.close()
+        // The sign-in holds the account until its cleanup is over; then remove is no longer busy.
+        var removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        for _ in 0..<250 where removing.error?.code == "busy" {
+            try await Task.sleep(for: .milliseconds(20))
+            removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        }
+        #expect(removing.error?.code == "unknown_account")
+        let logouts = h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }
+        #expect(logouts.map { $0["config_dir"] as? String } == [folder.path])
+        #expect(FileManager.default.fileExists(atPath: signedIn))
+        #expect(try await h.client.usage().map(\.account) == ["default"])
+    }
+
     // A sign-in that fails in a folder that was there before leaves that folder as it was.
     @Test func aFailedSignInLeavesAFolderThatWasThereBefore() async throws {
         let h = try Harness()

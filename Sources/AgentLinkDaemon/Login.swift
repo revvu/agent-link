@@ -9,13 +9,14 @@ final class ClaudeLogin: @unchecked Sendable {
     enum Step: Equatable {
         case openURL(String)
         case pasteCode
-        /// The login exited, with its status (nil when it ended on a signal).
-        case ended(Int32?)
     }
 
+    /// What the login prints for the client; it ends when the output ends, or earlier when the call is cancelled.
     let steps: AsyncStream<Step>
     private let codes: AsyncStream<String>.Continuation
-    private var task: Task<Void, Never>?
+    private let sent = Guarded(false)
+    /// The login process; its value is the exit status, nil when it gave none (ended on a signal or never ran).
+    private var task: Task<Int32?, Never>?
 
     init(claude: String, environment: [String: String], folder: URL) {
         let (steps, out) = AsyncStream.makeStream(of: Step.self)
@@ -60,10 +61,9 @@ final class ClaudeLogin: @unchecked Sendable {
                 codes.finish()
                 await written
             }
-            var status: Int32?
-            if case .exited(let code) = result?.terminationStatus { status = code }
-            out.yield(.ended(status))
             out.finish()
+            if case .exited(let code) = result?.terminationStatus { return code }
+            return nil
         }
     }
 
@@ -77,13 +77,20 @@ final class ClaudeLogin: @unchecked Sendable {
         return String(rest[..<end])
     }
 
-    func paste(_ code: String) { codes.yield(code.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    func paste(_ code: String) {
+        sent.with { $0 = true }
+        codes.yield(code.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Whether a code was handed to the login, which could then have saved a sign-in.
+    var codeSent: Bool { sent.with { $0 } }
 
     func cancel() {
         codes.finish()
         task?.cancel()
     }
 
-    /// Returns once the login process has ended and its output is read.
-    func wait() async { await task?.value }
+    /// Returns once the login process has ended and its output is read, with its exit status: nil when it gave
+    /// none.
+    func wait() async -> Int32? { await task?.value ?? nil }
 }
