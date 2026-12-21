@@ -83,4 +83,7 @@ final class ClaudeLogin: @unchecked Sendable {
         codes.finish()
         task?.cancel()
     }
+
+    /// Returns once the login process has ended and its output is read.
+    func wait() async { await task?.value }
 }

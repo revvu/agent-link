@@ -32,11 +32,12 @@ public final class Daemon: @unchecked Sendable {
     private struct State {
         var sessions: [String: Entry] = [:]
         var logins: [String: LoginEntry] = [:]
-        /// Connections that have gone: a session or sign-in that finishes starting for one of them is ended at once.
-        var closedOwners: Set<Int> = []
+        /// Connections open now, from `opened` to `closeAll`: a session or sign-in that finishes starting for any
+        /// other is ended at once.
+        var liveOwners: Set<Int> = []
         var shuttingDown = false
 
-        func gone(_ owner: Int) -> Bool { shuttingDown || closedOwners.contains(owner) }
+        func gone(_ owner: Int) -> Bool { shuttingDown || !liveOwners.contains(owner) }
     }
 
     private let state = Guarded(State())
@@ -60,6 +61,11 @@ public final class Daemon: @unchecked Sendable {
             let found = Task { await ClaudeCode.find(run: run) }
             findClaude = { await found.value.map { ($0.claude, $0.path) } }
         }
+    }
+
+    /// Called when a connection starts, before any of its requests.
+    public func opened(owner: Int) {
+        state.with { _ = $0.liveOwners.insert(owner) }
     }
 
     public func handle(_ r: Request, owner: Int, emit: @escaping Emit) async {
@@ -124,7 +130,7 @@ public final class Daemon: @unchecked Sendable {
     /// for it is ended as soon as it has started.
     public func closeAll(owner: Int) {
         let (mine, logins) = state.with { s -> ([AgentSession], [ClaudeLogin]) in
-            s.closedOwners.insert(owner)
+            s.liveOwners.remove(owner)
             let ids = s.sessions.filter { $0.value.owner == owner }.map(\.key)
             let sessions = ids.compactMap { s.sessions.removeValue(forKey: $0)?.session }
             let logins = s.logins.values.filter { $0.owner == owner }.compactMap(\.login)
@@ -160,15 +166,23 @@ public final class Daemon: @unchecked Sendable {
         return found
     }
 
-    /// Runs `body` holding the account's gate.
-    private func withGate<T>(_ name: String, _ body: () async -> T) async -> T {
-        await gates.acquire(name)
+    /// Runs `body` holding the account's gate; `refused` instead, with a busy error, while a sign-in of the account
+    /// runs or when the call was cancelled before its turn came.
+    private func withGate<T>(_ name: String, _ r: Request, _ emit: Emit, refused: T, _ body: () async -> T) async -> T {
+        guard await gates.acquire(name) else {
+            emit(.error(r.id, .busy, "\(name) is being signed in."))
+            return refused
+        }
+        // Handed the gate as the call was cancelled: nothing starts for a caller that has gone.
+        guard !Task.isCancelled else {
+            await gates.release(name)
+            emit(.error(r.id, .failed, "The call was cancelled."))
+            return refused
+        }
         let result = await body()
         await gates.release(name)
         return result
     }
-
-    private func signInRunning(_ name: String) -> Bool { state.with { $0.logins[name] != nil } }
 
     // MARK: - Accounts
 
@@ -188,9 +202,13 @@ public final class Daemon: @unchecked Sendable {
             if a.provider == Provider.claude {
                 let s = await claudeStatus(a)
                 out.append(AccountInfo(name: a.name, provider: a.provider, status: s.rawValue, setup: s.setupLine))
+            } else if !(a.baseURL.flatMap(URL.init(string:)).map(OpenAIStyleClient.isSecure) ?? false) {
+                // As open refuses it, so the list never calls an account ready that cannot answer.
+                out.append(AccountInfo(name: a.name, provider: a.provider, status: "not_https",
+                                       setup: "Connect it again with an https address", baseURL: a.baseURL))
             } else {
                 do {
-                    let has = try keys.read(a.name) != nil
+                    let has = try a.keyItem.flatMap(keys.read) != nil
                     out.append(AccountInfo(name: a.name, provider: a.provider, status: has ? "ready" : "no_key",
                                            setup: has ? nil : "Add the key with agent-link connect api", baseURL: a.baseURL))
                 } catch {
@@ -225,7 +243,7 @@ public final class Daemon: @unchecked Sendable {
                 return emit(Event(id: r.id, event: .done))
             }
             // The gate is taken before anything is made or started, and held until the sign-in is over.
-            guard await gates.tryAcquire(name) else {
+            guard await gates.tryAcquireSignIn(name) else {
                 return emit(.error(r.id, .busy, "\(name) is being signed in, connected or removed already."))
             }
             await connectClaude(name, owner: owner, r, emit)
@@ -239,40 +257,37 @@ public final class Daemon: @unchecked Sendable {
                                    "baseURL must be https, or http only to this Mac (localhost, 127.0.0.1 or ::1)."))
             }
             guard let key = r.key, !key.isEmpty else { return emit(.error(r.id, .badRequest, "connect api needs key.")) }
-            guard !signInRunning(name) else {
-                return emit(.error(r.id, .busy, "A sign-in for \(name) is running."))
-            }
-            await withGate(name) { connectAPI(name, base: base, key: key, r, emit) }
+            await withGate(name, r, emit, refused: ()) { connectAPI(name, base: base, key: key, r, emit) }
         default:
             emit(.error(r.id, .badRequest, "provider is claude or api."))
         }
     }
 
-    /// Saves the key, then the account; if the account cannot be saved the old key is put back, so the account
-    /// never pairs one server's address with another server's key.
+    /// Adds the key as a new Keychain item, then saves the address and that item's name in one write of the
+    /// accounts file. The file holds the old pair or the new one, never a mix, whatever fails or stops part way;
+    /// what can be left behind is only an item nothing names.
     private func connectAPI(_ name: String, base: String, key: String, _ r: Request, _ emit: Emit) {
-        let oldKey: String?
+        let old: Account?
         do {
-            if try accounts.find(name)?.provider == Provider.claude {
-                return emit(.error(r.id, .refused, "\(name) is a Claude account."))
-            }
-            oldKey = try keys.read(name)
+            old = try accounts.find(name)
+            if old?.provider == Provider.claude { return emit(.error(r.id, .refused, "\(name) is a Claude account.")) }
         } catch {
-            return emit(.error(r.id, .failed, "Could not read \(name) as it stands: \(error)"))
+            return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
         }
-        do { try keys.save(key, account: name) } catch {
+        let item = Account.newKeyItem(for: name)
+        do { try keys.add(key, account: item) } catch {
             return emit(.error(r.id, .failed, "The login Keychain did not take the key: \(error)"))
         }
         do {
-            try accounts.add(Account(name: name, provider: Provider.api, baseURL: base))
-            emit(Event(id: r.id, event: .done))
+            try accounts.add(Account(name: name, provider: Provider.api, baseURL: base, keyItem: item))
         } catch {
-            let restored: Bool
-            if let oldKey { restored = (try? keys.save(oldKey, account: name)) != nil }
-            else { restored = (try? keys.delete(name)) != nil }
-            emit(.error(r.id, .failed, "Could not save the account: \(error)."
-                        + (restored ? " The key is as it was." : " The new key stays in the login Keychain.")))
+            let cleaned = (try? keys.delete(item)) != nil
+            return emit(.error(r.id, .failed, "Could not save the account: \(error). \(name) is as it was."
+                               + (cleaned ? "" : " An unused key item \(item) stays in the login Keychain.")))
         }
+        // Nothing names the old item now; one that cannot be deleted is an unused item, not a wrong pairing.
+        if let previous = old?.keyItem { try? keys.delete(previous) }
+        emit(Event(id: r.id, event: .done))
     }
 
     /// Called holding the account's gate.
@@ -295,6 +310,7 @@ public final class Daemon: @unchecked Sendable {
             return true
         }
         guard reserved else { return emit(.error(r.id, .failed, "The connection closed before the sign-in started.")) }
+        // Runs after the login process has ended (it is awaited below), and before the caller frees the gate.
         defer { state.with { _ = $0.logins.removeValue(forKey: name) } }
         let folder = accounts.claudeFolder(name)
         do { try Folders.makePrivate(folder) } catch {
@@ -323,23 +339,54 @@ public final class Daemon: @unchecked Sendable {
         } onCancel: {
             login.cancel()
         }
+        // The process may still be writing into the folder after its steps stop; nothing below runs before it ends.
+        await login.wait()
+        let exited = status == .some(.some(0))
         var signedIn = false
-        if case .some(.some(0)) = status {
+        if exited {
             signedIn = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
                                                inherited: inherited, run: run) == .ready
         }
-        guard signedIn else {
-            // A sign-in that did not finish leaves nothing behind for an account that was not there before.
-            if !known { try? FileManager.default.removeItem(at: folder) }
-            return emit(.error(r.id, .failed, "The sign-in for \(name) did not finish."))
+        // Asked again after the last await: a caller that went meanwhile gets no account.
+        let stillWanted = !Task.isCancelled && !state.with { $0.gone(owner) }
+        guard signedIn, stillWanted else {
+            // An account that was not there before is left as it was: not signed in, with no folder.
+            if !known {
+                if exited { _ = await signOut(folder: folder, found: found) }
+                try? FileManager.default.removeItem(at: folder)
+            }
+            return emit(.error(r.id, .failed, stillWanted ? "The sign-in for \(name) did not finish."
+                                                         : "The call was cancelled before \(name) was saved."))
         }
         do {
             try accounts.add(Account(name: name, provider: Provider.claude))
             emit(Event(id: r.id, event: .done))
         } catch {
+            guard !known else {
+                return emit(.error(r.id, .failed, "\(name) signed in again, but the accounts file could not be saved: \(error)"))
+            }
+            // Not in the accounts file, remove could not reach it, so the sign-in is undone here.
+            let undone = await signOut(folder: folder, found: found) == nil
             emit(.error(r.id, .failed, "\(name) signed in, but the accounts file could not be saved: \(error). "
-                        + "Connect it again to keep it, or remove it."))
+                        + (undone ? "The sign-in was undone; connect it again."
+                                  : "Its sign-in stays in \(folder.path); connect \(name) again to keep or remove it.")))
         }
+    }
+
+    /// Signs the folder's account out and deletes the folder. Signed out means logout succeeded, or Claude Code
+    /// said loggedIn false afterwards; a status it could not give keeps the folder. Nil when done, else why not.
+    private func signOut(folder: URL, found: (claude: String, path: String?)) async -> String? {
+        let env = ClaudeCode.environment(from: inherited, path: found.path, configDir: folder)
+        if await run(found.claude, ["auth", "logout"], env)?.status != 0 {
+            guard await ClaudeCode.loggedIn(claude: found.claude, configDir: folder, path: found.path,
+                                            inherited: inherited, run: run) == false else {
+                return "claude auth logout did not sign it out"
+            }
+        }
+        do { try FileManager.default.removeItem(at: folder) } catch {
+            return "it is signed out, but its folder stays: \(error)"
+        }
+        return nil
     }
 
     private func remove(_ r: Request, _ emit: Emit) async {
@@ -347,8 +394,7 @@ public final class Daemon: @unchecked Sendable {
         guard name != Account.defaultName else {
             return emit(.error(r.id, .refused, "default is Claude Code's own sign-in; agent-link never signs it out."))
         }
-        guard !signInRunning(name) else { return emit(.error(r.id, .busy, "A sign-in for \(name) is running.")) }
-        await withGate(name) { await removeHolding(name, r, emit) }
+        await withGate(name, r, emit, refused: ()) { await removeHolding(name, r, emit) }
     }
 
     /// The account's record goes only once everything it kept is gone, so a removal that stopped part way can be
@@ -378,22 +424,16 @@ public final class Daemon: @unchecked Sendable {
                 guard let found = await findClaude() else {
                     return emit(.error(r.id, .notReady, "Install Claude Code to sign \(name) out; the account is kept."))
                 }
-                let env = ClaudeCode.environment(from: inherited, path: found.path, configDir: folder)
-                let logout = await run(found.claude, ["auth", "logout"], env)
-                if logout?.status != 0 {
-                    let after = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
-                                                        inherited: inherited, run: run)
-                    guard after == .signedOut else {
-                        return emit(.error(r.id, .failed, "claude auth logout did not sign \(name) out; the account is kept."))
-                    }
-                }
-                do { try FileManager.default.removeItem(at: folder) } catch {
-                    return emit(.error(r.id, .failed, "\(name) is signed out, but its folder stays: \(error)"))
+                if let why = await signOut(folder: folder, found: found) {
+                    return emit(.error(r.id, .failed, "\(name): \(why); the account is kept."))
                 }
             }
-            usage.forget(name)
+            // Its sessions are closed above, so no late reading of theirs can bring the old limits back.
+            do { try usage.forget(name) } catch {
+                return emit(.error(r.id, .failed, "\(name) is signed out, but its usage could not be cleared: \(error)"))
+            }
         } else {
-            do { try keys.delete(name) } catch {
+            do { try account.keyItem.map(keys.delete) } catch {
                 return emit(.error(r.id, .failed, "Could not delete \(name)'s key; the account is kept: \(error)"))
             }
         }
@@ -413,13 +453,9 @@ public final class Daemon: @unchecked Sendable {
             emit(.error(r.id, .badRequest, "\(r.call.rawValue) needs model."))
             return nil
         }
-        guard !signInRunning(name) else {
-            emit(.error(r.id, .busy, "A sign-in for \(name) is running."))
-            return nil
-        }
         // Held from reading the account to registering the session, so a removal either ends this session or
         // finds the account gone.
-        return await withGate(name) { await openHolding(name, model: model, r, owner: owner, emit: emit) }
+        return await withGate(name, r, emit, refused: nil) { await openHolding(name, model: model, r, owner: owner, emit: emit) }
     }
 
     private func openHolding(_ name: String, model: String, _ r: Request, owner: Int, emit: Emit) async -> AgentSession? {
@@ -480,7 +516,7 @@ public final class Daemon: @unchecked Sendable {
                 return nil
             }
             let key: String?
-            do { key = try keys.read(name) } catch {
+            do { key = try account.keyItem.flatMap(keys.read) } catch {
                 emit(.error(r.id, .failed, "Could not read \(name)'s key: \(error)"))
                 return nil
             }

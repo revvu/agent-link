@@ -59,16 +59,21 @@ sign-in is running, or a `remove` or `open` of it meanwhile, is `busy`.
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.
-The account is removed only once all of that is done: when Claude Code is missing, the logout leaves the account
-signed in, the folder cannot be deleted or the key cannot be deleted, `remove` ends with `error`, the account stays
+The account is removed only once all of that is done: when Claude Code is missing, the logout fails and Claude Code
+does not then report the account signed out, the folder cannot be deleted or the key cannot be deleted, `remove` ends with `error`, the account stays
 listed, and `remove` can be sent again.
 
 An API account's `baseURL` must be `https`, or plain `http` only to this Mac (`localhost`, `127.0.0.1` or `::1`),
-so a key and prompts never cross a network unencrypted; any other address is `bad_request` at `connect`, and
-`refused` at `open` for an account saved before this rule.
+so a key and prompts never cross a network unencrypted; any other address is `bad_request` at `connect`. An account
+saved before this rule is listed with status `not_https` and is `refused` at `open`. A server's redirect is held to
+the same rule: one to any other address is not followed, and the turn ends with `error`.
 
-`connect` of an API account saves the key, then the account's `baseURL`; if the account cannot be saved, the old
-key is put back, so an account never pairs one server's address with another server's key.
+`connect` of an API account adds the key as a new login Keychain item, then saves the account's `baseURL` and that
+item's name together in one write of the accounts file, and only then deletes the item of the key it replaced. So an
+account never pairs one server's address with another server's key, even when the write fails or the daemon stops
+part way, and two agent-link homes with an account of the same name keep separate keys.
+
+A new Claude account that signs in but cannot be saved is signed out again and its folder deleted.
 
 ## Events
 
@@ -89,14 +94,14 @@ A window is `{usedPercent, resetsAt}`: percent used, 0 to 100, and Unix seconds.
 Code's `rate_limit_event` lines, so an account shows no windows until a turn has run on it. agent-link never reads a
 token.
 
-Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `no_key` or `keychain_error` (the login
-Keychain could not be read, for example while it is locked); `setup` says what to do when not ready.
+Account `status` is `ready`, `signed_out`, `not_found`, `too_old`, `no_key`, `not_https` (an API account whose
+saved address is plain `http` to another machine) or `keychain_error` (the login Keychain could not be read, for
+example while it is locked); `setup` says what to do when not ready.
 
 ### Error codes
 
 `bad_request`, `unknown_account`, `unknown_session`, `not_ready` (Claude Code is missing, too old or signed out; the
-message is the setup line), `no_key`, `busy` (a turn is already running, or the account is being signed in,
-connected or removed), `no_turn` (steer with no turn running),
+message is the setup line), `no_key`, `busy` (a turn is already running, or the account is being signed in), `no_turn` (steer with no turn running),
 `refused`, `failed`. A client that cannot reach the socket reports `not_running`.
 
 ## Example

@@ -71,10 +71,13 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     }
 
     func send(_ text: String, requestID: String, emit: @escaping Emit) async {
+        // The prompt is queued under the lock, so a stop that finds this turn finds its prompt already ahead of
+        // the interrupt it sends.
         let started = state.with { s -> ClaudeProcess? in
             guard !s.closed, s.turn == nil else { return nil }
             if s.process.hasEnded { s.process = launch() }
             s.turn = Turn()
+            s.process.write(ClaudeCode.userLine(text))
             return s.process
         }
         guard var process = started else {
@@ -83,7 +86,6 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                         closed ? "The session is closed." : "A turn is already running in this session."))
             return
         }
-        process.write(ClaudeCode.userLine(text))
         var limited = false
         while true {
             var result: String?? = .none
@@ -96,8 +98,11 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                         emit(Event(id: requestID, event: .toolCall, sessionId: id, name: name, input: input))
                     case .rateLimit(let status, let five, let seven):
                         if status == "rejected" { limited = true }
-                        let u = usage.record(account: account, status: status, fiveHour: five, sevenDay: seven)
-                        emit(Event(id: requestID, event: .usage, sessionId: id, usage: [u]))
+                        // Not once closed: the account may be removed by now, and its readings forgotten.
+                        let u = state.with { s in
+                            s.closed ? nil : usage.record(account: account, status: status, fiveHour: five, sevenDay: seven)
+                        }
+                        if let u { emit(Event(id: requestID, event: .usage, sessionId: id, usage: [u])) }
                     case .result(let error):
                         result = .some(error)
                         break reading
@@ -116,6 +121,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                     turn.steer = nil
                     s.turn = turn
                     if s.process.hasEnded || result == nil { s.process.stop(); s.process = launch() }
+                    s.process.write(ClaudeCode.userLine(words))
                     return .steer(words, s.process)
                 }
                 s.turn = nil
@@ -123,9 +129,8 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
             }
             let stopped: Bool
             switch next {
-            case .steer(let words, let p):
+            case .steer(_, let p):
                 process = p
-                process.write(ClaudeCode.userLine(words))
                 continue
             case .end(let s):
                 stopped = s
@@ -207,8 +212,10 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
         Task { [weak self] in
             try? await Task.sleep(for: grace)
             guard let self else { return }
-            let unanswered = self.state.with { s in s.turn?.pendingInterrupt == token && s.process === process }
-            if unanswered { process.stop() }
+            // Checked and stopped in one step, so a turn that answers or a process replaced meanwhile is never hit.
+            self.state.with { s in
+                if s.turn?.pendingInterrupt == token && s.process === process { process.stop() }
+            }
         }
         return true
     }
@@ -274,6 +281,8 @@ final class APISession: AgentSession, @unchecked Sendable {
                 let t = Task { () -> (reply: String, failure: Error?) in
                     var reply = ""
                     do {
+                        // A stop or close that came before this task ran sends nothing.
+                        try Task.checkCancellation()
                         for try await piece in client.stream(messages: messages) {
                             reply += piece
                             emit(Event(id: requestID, event: .text, sessionId: id, text: piece))

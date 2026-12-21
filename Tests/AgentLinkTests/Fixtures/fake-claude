@@ -4,7 +4,8 @@ Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
 
   --version              prints 2.1.322 (Claude Code)
   auth status            loggedIn is true for the default account (no CLAUDE_CONFIG_DIR) and, for an extra
-                         account, when its folder holds signed-in
+                         account, when its folder holds signed-in; with status-fails in that folder it prints
+                         nothing and exits 1, as a status that cannot be read
   auth login             prints the sign-in address and the code prompt as Claude Code 2.1.322 does, reads a code;
                          the code good writes signed-in into CLAUDE_CONFIG_DIR and exits 0, any other exits 1
   auth logout            removes signed-in from CLAUDE_CONFIG_DIR; with keep-signed-in in that folder it fails
@@ -42,6 +43,8 @@ if args[:1] == ["auth"]:
     marker = os.path.join(config_dir, "signed-in") if config_dir else None
     log("auth", argv=args)
     if args[1:2] == ["status"]:
+        if config_dir and os.path.exists(os.path.join(config_dir, "status-fails")):
+            sys.exit(1)
         print(json.dumps({"loggedIn": marker is None or os.path.exists(marker)}))
         sys.exit(0)
     if args[1:2] == ["login"]:

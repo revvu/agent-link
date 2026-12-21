@@ -2,9 +2,9 @@ import AgentLink
 import Foundation
 import Testing
 
-// Accounts: connect, remove and accounts with a stand-in claude. Intent: each extra account
-// gets a 0700 folder and runs claude auth login with CLAUDE_CONFIG_DIR set; connect yields open_url, paste_code or
-// done). A mistake could sign an account out.
+// Accounts: connect, remove and accounts with a stand-in claude. Intent: each extra account gets a 0700 folder and
+// runs claude auth login with CLAUDE_CONFIG_DIR set; connect yields open_url, paste_code or done. A mistake here
+// could sign an account out or strand a sign-in, so removal and failed sign-ins are checked closely.
 @Suite(.serialized, .timeLimit(.minutes(1))) struct AccountTests {
     func mode(_ path: String) throws -> Int {
         try (FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber).intValue
@@ -90,7 +90,7 @@ import Testing
         #expect(r.error?.code == "bad_request")
     }
 
-    // Review finding connection-ownership: only the connection that started a sign-in can paste its code.
+    // Only the connection that started a sign-in can paste its code.
     @Test func aSignInCodeIsTakenOnlyFromTheConnectionThatStartedIt() async throws {
         let h = try Harness()
         let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
@@ -113,8 +113,7 @@ import Testing
         #expect(events.last?.event == .done)
     }
 
-    // Review finding removal-false-success: a logout that leaves the account signed in keeps the account and its
-    // folder, so remove can be tried again.
+    // A logout that leaves the account signed in keeps the account and its folder, so remove can be tried again.
     @Test func aLogoutThatFailsKeepsTheAccount() async throws {
         let h = try Harness()
         _ = await connect(h, "work", code: "good")
@@ -126,8 +125,39 @@ import Testing
         #expect(try await h.client.accounts().map(\.name) == ["default", "work"])
     }
 
-    // Review finding account-operation-races: one sign-in per account at a time; a second is refused before it
-    // starts anything.
+    // A failed logout whose result cannot be read either (auth status fails too) is not taken for signed out: the
+    // account and its folder stay.
+    @Test func aLogoutWhoseResultIsUnknownKeepsTheAccount() async throws {
+        let h = try Harness()
+        _ = await connect(h, "work", code: "good")
+        let folder = h.home.appendingPathComponent("accounts/claude/work")
+        for marker in ["keep-signed-in", "status-fails"] {
+            try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
+        }
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(r.error?.code == "failed")
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("signed-in").path))
+        #expect(try await h.client.usage().map(\.account) == ["default", "work"])
+    }
+
+    // A new account that signed in but could not be saved is signed out and its folder deleted, since remove could
+    // not find it to clean up.
+    @Test func aSignInThatCannotBeSavedIsUndone() async throws {
+        let h = try Harness()
+        // A folder where the accounts file's replacement is written makes that write fail.
+        try FileManager.default.createDirectory(at: h.home.appendingPathComponent(".accounts.json.new"),
+                                                withIntermediateDirectories: false)
+        let (_, error) = await connect(h, "work", code: "good")
+        let folder = h.home.appendingPathComponent("accounts/claude/work").path
+        #expect(error?.code == "failed")
+        #expect(error?.message.hasSuffix("The sign-in was undone; connect it again.") == true)
+        let logouts = h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }
+        #expect(logouts.map { $0["config_dir"] as? String } == [folder])
+        #expect(!FileManager.default.fileExists(atPath: folder))
+    }
+
+    // One sign-in per account at a time, and nothing waits behind one: a second sign-in, a remove or an open of
+    // that account is refused before it starts anything.
     @Test func aSecondSignInForTheSameAccountIsRefused() async throws {
         let h = try Harness()
         let first = h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude"))
@@ -135,7 +165,13 @@ import Testing
         while let e = try await it.next(), e.event != .pasteCode {}
         let second = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude")))
         #expect(second.error?.code == "busy")
+        let removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        #expect(removing.error?.code == "busy")
+        let opening = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, account: "work",
+                                                        model: "claude-haiku-5-5")))
+        #expect(opening.error?.code == "busy")
         #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "login"] }.count == 1)
+        #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "logout"] }.isEmpty)
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "work",
                                                provider: "claude", code: "good"))
         while let _ = try await it.next() {}

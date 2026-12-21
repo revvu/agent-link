@@ -60,6 +60,17 @@ public enum ClaudeCode {
         return .ready
     }
 
+    /// What `claude auth status` says of loggedIn for `configDir`; nil when it could not be run, ran too long or
+    /// printed no loggedIn, so a caller can tell "signed out" from "could not tell".
+    public static func loggedIn(claude: String, configDir: URL?, path: String? = nil,
+                                inherited: [String: String] = ProcessInfo.processInfo.environment,
+                                run: Run = run) async -> Bool? {
+        let env = environment(from: inherited, path: path, configDir: configDir)
+        guard let auth = await run(claude, ["auth", "status"], env),
+              let obj = (try? JSONSerialization.jsonObject(with: Data(auth.output.utf8))) as? [String: Any] else { return nil }
+        return obj["loggedIn"] as? Bool
+    }
+
     /// `claude --version` prints "2.1.322 (Claude Code)".
     static func isBelowMinimum(_ printed: String) -> Bool {
         let numbers = printed.split(separator: " ").first?.split(separator: ".").map { Int($0) } ?? []

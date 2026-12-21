@@ -104,7 +104,7 @@ public struct Request: Codable, Equatable, Sendable {
 public struct AccountInfo: Codable, Equatable, Sendable {
     public var name: String
     public var provider: String
-    /// ready, signed_out, not_found, too_old or no_key.
+    /// ready, signed_out, not_found or too_old for Claude; ready, no_key, not_https or keychain_error for API.
     public var status: String
     /// What to do when not ready, as one line ("Sign in to Claude Code"); nil when ready.
     public var setup: String?
@@ -231,26 +231,33 @@ public enum Wire {
     }
 }
 
-/// One connected socket, shared by its reader and its writers. Whole lines are written under one lock, and the
-/// descriptor is closed under the same lock, so no write lands half-interleaved or on a number the system has
-/// since given to another file.
+/// One connected socket, shared by its reader and its writers. Whole lines are written one at a time under the
+/// write lock, so none lands half-interleaved. The descriptor is closed only holding the write lock too, so no
+/// write reaches a number the system has since given to another file. Shutdown takes only the short lifetime
+/// lock, so it can wake a writer blocked on a peer that stopped reading.
 public final class SocketLine: @unchecked Sendable {
     public let fd: Int32
-    private let lock = NSLock()
+    private let writing = NSLock()
+    private let lifetime = NSLock()
     private var closed = false
 
     public init(fd: Int32) { self.fd = fd }
 
-    /// Writes one whole line; false when the socket is closed or the write failed.
+    /// Writes one whole line; false when the socket is closed or the write failed. A line cut part way cannot be
+    /// finished or taken back, so the socket is shut down then and the peer sees the connection end.
     @discardableResult
     public func write(_ data: Data) -> Bool {
-        lock.withLock {
-            guard !closed else { return false }
+        writing.withLock {
+            guard lifetime.withLock({ !closed }) else { return false }
             return data.withUnsafeBytes { raw -> Bool in
                 var offset = 0
                 while offset < raw.count {
                     let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
-                    if n <= 0 { return false }
+                    if n < 0, errno == EINTR { continue }
+                    if n <= 0 {
+                        if offset > 0 { shutdown() }
+                        return false
+                    }
                     offset += n
                 }
                 return true
@@ -258,17 +265,20 @@ public final class SocketLine: @unchecked Sendable {
         }
     }
 
-    /// Ends both directions, which wakes a reader blocked on this socket; the descriptor stays open for it.
+    /// Ends both directions, which wakes a reader or writer blocked on this socket; the descriptor stays open.
     public func shutdown() {
-        lock.withLock { if !closed { _ = Darwin.shutdown(fd, SHUT_RDWR) } }
+        lifetime.withLock { if !closed { _ = Darwin.shutdown(fd, SHUT_RDWR) } }
     }
 
-    /// Closes the descriptor once; later writes are refused.
+    /// Closes the descriptor once, after any write in progress has given up; later writes are refused.
     public func close() {
-        lock.withLock {
-            guard !closed else { return }
-            closed = true
-            Darwin.close(fd)
+        shutdown()
+        writing.withLock {
+            lifetime.withLock {
+                guard !closed else { return }
+                closed = true
+                Darwin.close(fd)
+            }
         }
     }
 }

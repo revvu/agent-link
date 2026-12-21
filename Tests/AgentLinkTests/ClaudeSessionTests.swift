@@ -178,7 +178,7 @@ import Testing
         #expect(r.error?.code == "unknown_session")
     }
 
-    // Review finding connection-ownership: a session answers only the connection that opened it.
+    // A session answers only the connection that opened it.
     @Test func anotherConnectionCannotDriveASession() async throws {
         let h = try Harness()
         let owner = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
@@ -193,8 +193,7 @@ import Testing
         #expect(text(r.events) == "Reply to: hello.")
     }
 
-    // Review finding disconnect-during-open: a session that finishes opening after its connection went is closed,
-    // not kept.
+    // A session that finishes opening after its connection went is closed, not kept.
     @Test func aSessionOpenedForAConnectionThatWentIsClosed() async throws {
         let h = try Harness()
         let gone = 9_999
@@ -211,7 +210,7 @@ import Testing
         }
     }
 
-    // Intent: open takes the app's system prompt, MCP servers, allowed tools and cwd. A folder the app
+    // open takes the app's system prompt, MCP servers, allowed tools and cwd. A folder the app
     // names is the app's: the session runs there, and close leaves it and its files alone.
     @Test func aSessionInTheAppsFolderCallsToolsAndCloseLeavesTheFolder() async throws {
         let h = try Harness()

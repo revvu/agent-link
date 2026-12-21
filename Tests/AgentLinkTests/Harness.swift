@@ -6,12 +6,22 @@ import Security
 let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
 let fakeClaude = fixtures.appendingPathComponent("fake-claude").path
 
-/// API keys held in memory, standing in for the login Keychain.
+/// API keys held in memory, standing in for the login Keychain; one store can serve two daemons, as the one login
+/// Keychain serves every agent-link home.
 final class MemoryKeys: KeyStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var keys: [String: String] = [:]
     func read(_ account: String) -> String? { lock.withLock { keys[account] } }
-    func save(_ value: String, account: String) { lock.withLock { keys[account] = value } }
+    /// Throws on a name already there, as SecItemAdd does.
+    func add(_ value: String, account: String) throws {
+        try lock.withLock {
+            guard keys[account] == nil else { throw KeyStoreError(status: errSecDuplicateItem) }
+            keys[account] = value
+        }
+    }
+    /// Every key held, sorted.
+    var values: [String] { lock.withLock { keys.values.sorted() } }
+    func removeAll() { lock.withLock { keys = [:] } }
     /// Set to make delete fail as a locked Keychain does.
     var deleteFails = false
     func delete(_ account: String) throws {
@@ -28,12 +38,13 @@ final class MemoryKeys: KeyStoring, @unchecked Sendable {
 final class Harness {
     let home: URL
     let log: URL
-    let keys = MemoryKeys()
+    let keys: MemoryKeys
     let daemon: Daemon
     let server: SocketServer
     let client: AgentLinkClient
 
-    init(interruptGrace: Duration = .seconds(3)) throws {
+    init(interruptGrace: Duration = .seconds(3), keys: MemoryKeys = MemoryKeys()) throws {
+        self.keys = keys
         // Short: a socket path holds at most 103 bytes.
         home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

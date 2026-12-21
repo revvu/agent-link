@@ -25,35 +25,53 @@ func client() throws -> AgentLinkClient {
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("agent-link: \(message)\n".utf8))
-    Terminal.restore()
+    Terminal.restore(ending: true)
     Foundation.exit(1)
 }
 
 /// The terminal's settings while a secret is typed with echo off, so a command that ends during that wait (the
-/// sign-in finished in the browser) gives the terminal its echo back.
+/// sign-in finished in the browser, an error, Ctrl-C) gives the terminal its echo back.
 enum Terminal {
+    enum Hidden { case hidden, failed, ending }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var saved: termios?
+    /// Set once the command is ending: a reader thread that comes late must not turn echo off again.
+    nonisolated(unsafe) private static var ending = false
 
-    static func hideEcho() -> Bool {
+    static func hideEcho() -> Hidden {
         lock.withLock {
+            guard !ending else { return .ending }
             var current = termios()
-            guard tcgetattr(STDIN_FILENO, &current) == 0 else { return false }
-            saved = current
+            guard tcgetattr(STDIN_FILENO, &current) == 0 else { return .failed }
             var quiet = current
             quiet.c_lflag &= ~tcflag_t(ECHO)
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet)
-            return true
+            // Kept for the signal handler before echo goes off, so an interrupt at any point restores it.
+            interruptedSettings = current
+            signal(SIGINT, restoreAndExit)
+            signal(SIGTERM, restoreAndExit)
+            guard tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0 else { return .failed }
+            saved = current
+            return .hidden
         }
     }
 
-    static func restore() {
+    static func restore(ending: Bool = false) {
         lock.withLock {
+            if ending { Self.ending = true }
             guard var s = saved else { return }
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &s)
             saved = nil
         }
     }
+}
+
+/// Read by the signal handler, which can take no lock: tcsetattr and _exit are safe to call from one.
+nonisolated(unsafe) private var interruptedSettings = termios()
+
+private func restoreAndExit(_ signal: Int32) {
+    tcsetattr(STDIN_FILENO, TCSANOW, &interruptedSettings)
+    _exit(128 + signal)
 }
 
 func printJSON<T: Encodable>(_ value: T) {
@@ -70,8 +88,13 @@ func say(_ text: String) {
 /// in the scrollback; piped input is read as it comes.
 func readSecretLine(prompt: String) -> String? {
     guard isatty(STDIN_FILENO) == 1 else { return readLine(strippingNewline: true) }
+    // Echo goes off before the prompt shows, so nothing typed at the prompt can appear.
+    switch Terminal.hideEcho() {
+    case .ending: return nil
+    case .failed: fail("Could not turn off the terminal's echo, so no secret is read from it; pipe it in instead.")
+    case .hidden: break
+    }
     FileHandle.standardError.write(Data(prompt.utf8))
-    _ = Terminal.hideEcho()
     defer {
         Terminal.restore()
         FileHandle.standardError.write(Data("\n".utf8))
@@ -156,7 +179,7 @@ struct Connect: AsyncParsableCommand {
                         }
                     case .done:
                         // The code reader may still be waiting on standard input; the sign-in is over.
-                        Terminal.restore()
+                        Terminal.restore(ending: true)
                         say("Signed in \(name).\n")
                         Foundation.exit(0)
                     default:

@@ -26,7 +26,7 @@ public final class AgentLinkClient: @unchecked Sendable {
         private var waiting: [String: AsyncThrowingStream<Event, Error>.Continuation] = [:]
         private var ended = false
 
-        /// Adds a call; false when its id is already waiting or the connection has ended.
+        /// Adds a call; the error to end it with when its id is already waiting or the connection has ended, else nil.
         func add(_ id: String, _ c: AsyncThrowingStream<Event, Error>.Continuation) -> AgentLinkError? {
             lock.withLock {
                 if ended { return AgentLinkError(code: "disconnected", message: "The connection to agentlinkd is closed.") }

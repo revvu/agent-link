@@ -9,9 +9,19 @@ public struct Account: Codable, Equatable, Sendable {
     public var provider: String
     /// api: the OpenAI-style server's base URL.
     public var baseURL: String?
+    /// api: the login Keychain item (its account attribute, under service agent-link) holding this account's key.
+    /// Each connect makes a new item with a fresh name and saves it here beside baseURL, so the address and the
+    /// key are bound in one record: an open never pairs one with the other's predecessor, and two agent-link
+    /// homes never share an item.
+    public var keyItem: String?
 
-    public init(name: String, provider: String, baseURL: String? = nil) {
-        self.name = name; self.provider = provider; self.baseURL = baseURL
+    public init(name: String, provider: String, baseURL: String? = nil, keyItem: String? = nil) {
+        self.name = name; self.provider = provider; self.baseURL = baseURL; self.keyItem = keyItem
+    }
+
+    /// A fresh Keychain item name for a key of account `name`.
+    public static func newKeyItem(for name: String) -> String {
+        name + "." + UUID().uuidString.prefix(8).lowercased()
     }
 
     public static let defaultName = "default"
@@ -77,8 +87,7 @@ public final class AccountStore: @unchecked Sendable {
         try Folders.makePrivate(home)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(all).write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try Folders.replace(file, with: try encoder.encode(all))
     }
 }
 
@@ -87,6 +96,22 @@ enum Folders {
     static func makePrivate(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    /// Replaces `file` with `data` in one rename, from a file made 0600 before it holds anything: when this
+    /// throws, `file` is as it was.
+    static func replace(_ file: URL, with data: Data) throws {
+        let temporary = file.deletingLastPathComponent().appendingPathComponent("." + file.lastPathComponent + ".new")
+        unlink(temporary.path)
+        guard FileManager.default.createFile(atPath: temporary.path, contents: data,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temporary.path])
+        }
+        guard rename(temporary.path, file.path) == 0 else {
+            let code = errno
+            unlink(temporary.path)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
     }
 }
 
@@ -113,7 +138,8 @@ public final class UsageStore: @unchecked Sendable {
             u.sevenDay = sevenDay ?? u.sevenDay
             u.readAt = at.timeIntervalSince1970
             byAccount[account] = u
-            save()
+            // A reading that cannot be saved is still served; the next one saves both.
+            try? save()
             return u
         }
     }
@@ -124,21 +150,22 @@ public final class UsageStore: @unchecked Sendable {
     }
 
     /// Forgets a removed account's readings, in the file too, so a new account of the same name starts unknown.
-    public func forget(_ account: String) {
-        lock.withLock {
-            byAccount.removeValue(forKey: account)
-            save()
+    /// Throws when the file could not be saved without them.
+    public func forget(_ account: String) throws {
+        try lock.withLock {
+            let removed = byAccount.removeValue(forKey: account)
+            do { try save() } catch {
+                byAccount[account] = removed
+                throw error
+            }
         }
     }
 
     /// Called under the lock.
-    private func save() {
+    private func save() throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(Array(byAccount.values).sorted { $0.account < $1.account }) {
-            try? data.write(to: file, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        }
+        try Folders.replace(file, with: try encoder.encode(Array(byAccount.values).sorted { $0.account < $1.account }))
     }
 }
 
@@ -146,8 +173,8 @@ public final class UsageStore: @unchecked Sendable {
 public protocol KeyStoring: Sendable {
     /// The key, or nil when there is none; throws when the store could not be read.
     func read(_ account: String) throws -> String?
-    /// Adds the key, or replaces it in place; a failure leaves the old key as it was.
-    func save(_ value: String, account: String) throws
+    /// Adds a new item; throws if an item of that name is already there, which is left as it was.
+    func add(_ value: String, account: String) throws
     /// Deletes the key; succeeds when there was none.
     func delete(_ account: String) throws
 }
@@ -159,22 +186,28 @@ public struct KeyStoreError: Error, CustomStringConvertible {
     }
 }
 
-/// API keys in the login Keychain under service "agent-link", one item per account; never written to a file.
+/// API keys in the login Keychain under service "agent-link", one item per connect of an API account, named by
+/// that account's keyItem; never written to a file.
 /// Every query names the login Keychain itself, not whatever the default keychain or search list is.
 public struct KeychainKeys: KeyStoring {
     public static let service = "agent-link"
-    let keychain: SecKeychain?
 
-    public init() {
+    /// Opened only when a key is read, added or deleted, so a daemon that never handles an API account never
+    /// touches the Keychain.
+    public init() {}
+
+    private func loginKeychain() throws -> SecKeychain {
         var ref: SecKeychain?
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Keychains/login.keychain-db").path
         // SecKeychainOpen is deprecated, but it is the one way to name the login Keychain file itself.
-        keychain = SecKeychainOpen(path, &ref) == errSecSuccess ? ref : nil
+        let status = SecKeychainOpen(path, &ref)
+        guard status == errSecSuccess, let ref else { throw KeyStoreError(status: status) }
+        return ref
     }
 
     private func base(_ account: String) throws -> [String: Any] {
-        guard let keychain else { throw KeyStoreError(status: errSecNoSuchKeychain) }
+        let keychain = try loginKeychain()
         return [kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Self.service,
                 kSecAttrAccount as String: account,
@@ -193,16 +226,11 @@ public struct KeychainKeys: KeyStoring {
         return String(data: data, encoding: .utf8)
     }
 
-    public func save(_ value: String, account: String) throws {
-        let data = Data(value.utf8)
-        let query = try base(account)
-        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw KeyStoreError(status: updated) }
-        var add = query
+    public func add(_ value: String, account: String) throws {
+        var add = try base(account)
         add.removeValue(forKey: kSecMatchSearchList as String)
-        add[kSecUseKeychain as String] = keychain
-        add[kSecValueData as String] = data
+        add[kSecUseKeychain as String] = try loginKeychain()
+        add[kSecValueData as String] = Data(value.utf8)
         let added = SecItemAdd(add as CFDictionary, nil)
         guard added == errSecSuccess else { throw KeyStoreError(status: added) }
     }

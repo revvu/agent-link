@@ -5,8 +5,9 @@ import Foundation
 /// it got that far. One thread accepts; each connection gets a thread reading its lines and a task per request.
 ///
 /// A lock file beside the socket, held with flock for as long as the server runs, decides which daemon owns the
-/// socket: the holder may replace a socket file left by a daemon that died, and no one else touches it. At stop the
-/// server removes the socket file only if it is still the one this server bound.
+/// socket: the holder may replace a socket file left by a daemon that died, and no one else touches it. Anything
+/// else at the path - a file that is not a socket, or a socket something still answers on - is left alone and the
+/// server does not start. At stop the server removes the socket file only if it is still the one this server bound.
 public final class SocketServer: @unchecked Sendable {
     public let path: String
     let daemon: Daemon
@@ -42,8 +43,14 @@ public final class SocketServer: @unchecked Sendable {
             Darwin.close(lock)
             return StartError(description: why)
         }
-        // Holding the lock, any socket file here was left by a daemon that is gone.
-        if unlink(path) != 0, errno != ENOENT { throw give(-1, "Could not remove the old socket \(path): errno \(errno)") }
+        var old = stat()
+        if lstat(path, &old) == 0 {
+            guard old.st_mode & S_IFMT == S_IFSOCK else { throw give(-1, "\(path) is not a socket; it is left as it is.") }
+            guard !Self.answers(&addr) else { throw give(-1, "Something is already listening at \(path).") }
+            if unlink(path) != 0, errno != ENOENT { throw give(-1, "Could not remove the old socket \(path): errno \(errno)") }
+        } else if errno != ENOENT {
+            throw give(-1, "Could not read \(path): errno \(errno)")
+        }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw give(-1, "socket failed: errno \(errno)") }
         // The 0700 folder keeps other users out between bind and chmod. A umask is not used for this: it is
@@ -65,6 +72,18 @@ public final class SocketServer: @unchecked Sendable {
         let thread = Thread { [self] in acceptLoop(fd) }
         thread.name = "agentlinkd accept"
         thread.start()
+    }
+
+    /// Whether a connect to the socket at `addr` succeeds, that is, whether something listens there.
+    private static func answers(_ addr: inout UnixAddress) -> Bool {
+        let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probe >= 0 else { return false }
+        defer { Darwin.close(probe) }
+        return withUnsafePointer(to: &addr.raw) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        } == 0
     }
 
     /// Stops accepting, ends every connection, closes every session, removes this server's own socket file and
@@ -99,13 +118,18 @@ public final class SocketServer: @unchecked Sendable {
             var on: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             let owner = counter.with { $0 += 1; return $0 }
+            daemon.opened(owner: owner)
             let connection = Connection(socket: SocketLine(fd: client), owner: owner, daemon: daemon)
             let kept = state.with { s -> Bool in
                 guard s.listener == fd else { return false }
                 s.connections[owner] = connection
                 return true
             }
-            guard kept else { connection.socket.close(); return }
+            guard kept else {
+                connection.socket.close()
+                daemon.closeAll(owner: owner)
+                return
+            }
             let thread = Thread { [self] in
                 connection.serve()
                 state.with { _ = $0.connections.removeValue(forKey: owner) }

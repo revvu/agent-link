@@ -57,7 +57,8 @@ make uninstall
 `AGENT_LINK_LIVE=1 make test` adds the end-to-end check on the real Claude Code, on Claude Haiku, through this
 Mac's own sign-in: a few short turns of the plan. `AGENT_LINK_LIVE_LOGIN=1 make test` starts a real sign-in of a
 throwaway account up to its link, then cancels it. `AGENT_LINK_LIVE_KEYCHAIN=1 make test` checks the API-key path
-with one throwaway login Keychain item, under an account name no other item has, and a stub server on loopback.
+with one throwaway login Keychain item, which agentlinkd adds under an account name no other item has and deletes
+at the end, and a stub server on loopback.
 
 `make install LABEL=<label> AGENT_LINK_HOME=<folder> BIN_DIR=<folder>` installs a second daemon beside the real one,
 on its own socket, for checking an install; `make uninstall` with the same `LABEL` and `BIN_DIR` removes it.

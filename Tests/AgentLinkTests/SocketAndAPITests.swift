@@ -4,8 +4,9 @@ import CryptoKit
 import Foundation
 import Testing
 
-// Intent: the socket is mode 0600, one JSON object per line; the API adapter is an
-// OpenAI-style chat client with keys in the login Keychain (here MemoryKeys stands in for it).
+// Intent: the socket is mode 0600 and carries one JSON object per line; the API adapter is an OpenAI-style chat
+// client with keys in the login Keychain (here MemoryKeys stands in for it), and it sends a key and prompts only
+// over https, or over plain http only to this Mac.
 @Suite(.serialized, .timeLimit(.minutes(1))) struct SocketTests {
     func mode(_ path: String) throws -> Int {
         try (FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber).intValue
@@ -54,6 +55,18 @@ import Testing
         do { _ = try AgentLinkClient(socket: URL(fileURLWithPath: path)) } catch let e as AgentLinkError {
             #expect(e.code == AgentLinkError.notRunningCode)
         }
+    }
+
+    // A daemon that starts never deletes a file it did not make.
+    @Test func aFileThatIsNotASocketIsLeftAlone() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let path = home.appendingPathComponent("agent-link.sock").path
+        try "notes".write(toFile: path, atomically: false, encoding: .utf8)
+        let server = SocketServer(path: path, daemon: Daemon(home: home, claude: fakeClaude, keys: MemoryKeys()))
+        #expect(throws: SocketServer.StartError.self) { try server.start() }
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == "notes")
     }
 
     @Test func aLineThatIsNotARequestGetsABadRequestError() async throws {
@@ -110,12 +123,18 @@ import Testing
                                                baseURL: "http://127.0.0.1:\(port)/v1", key: key))
     }
 
+    /// The accounts file as saved, by account name.
+    func saved(_ h: Harness) throws -> [String: Account] {
+        let data = try Data(contentsOf: h.home.appendingPathComponent("accounts.json"))
+        return Dictionary(uniqueKeysWithValues: try JSONDecoder().decode([Account].self, from: data).map { ($0.name, $0) })
+    }
+
     @Test func anAPIAccountAnswersWithItsKeyAndKeepsTheConversation() async throws {
         let stub = try Stub()
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
         // The key went to the key store, not the accounts file.
-        #expect(try h.keys.read("stub") == "sk-test-123")
+        #expect(h.keys.values == ["sk-test-123"])
         let file = try String(contentsOf: h.home.appendingPathComponent("accounts.json"), encoding: .utf8)
         #expect(!file.contains("sk-test-123"))
         #expect(try await h.client.accounts().last == AccountInfo(name: "stub", provider: "api", status: "ready",
@@ -139,7 +158,7 @@ import Testing
         let stub = try Stub()
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
-        try h.keys.delete("stub")
+        h.keys.removeAll()
         await #expect(throws: AgentLinkError(code: "no_key", message: "No key for stub in the login Keychain.")) {
             _ = try await h.client.open(model: "stub-model", account: "stub")
         }
@@ -160,12 +179,11 @@ import Testing
         let h = try Harness()
         try await addAccount(h, port: stub.port, key: "sk-test-123")
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .remove, account: "stub"))
-        #expect(try h.keys.read("stub") == nil)
+        #expect(h.keys.values.isEmpty)
         #expect(try await h.client.accounts().map(\.name) == ["default"])
     }
 
-    // Review finding removal-false-success: a key that could not be deleted keeps its account, so remove can be
-    // tried again.
+    // A key that could not be deleted keeps its account, so remove can be tried again.
     @Test func aKeyThatCannotBeDeletedKeepsItsAccount() async throws {
         let stub = try Stub()
         let h = try Harness()
@@ -179,21 +197,104 @@ import Testing
         #expect(try await h.client.accounts().map(\.name) == ["default"])
     }
 
-    // Intent: require HTTPS except for connections within this Mac.
+    // Keys and prompts go over https, or plain http only to this Mac.
     @Test func aRemotePlainHTTPServerIsRefusedAndNoKeyIsSaved() async throws {
         let h = try Harness()
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "remote",
                                                   provider: "api", baseURL: "http://api.example.com/v1", key: "sk-test-123")))
         #expect(r.error?.code == "bad_request")
-        #expect(try h.keys.read("remote") == nil)
+        #expect(h.keys.values.isEmpty)
         #expect(try await h.client.accounts().map(\.name) == ["default"])
         _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "secure", provider: "api",
                                                baseURL: "https://api.example.com/v1", key: "sk-test-456"))
         #expect(try await h.client.accounts().map(\.name) == ["default", "secure"])
     }
 
-    // Review finding truncated-stream: a stream that stops with no finish_reason and no [DONE] is a reply cut
-    // off, not a whole one.
+    // An account saved with a remote plain-http address, as an older or hand-edited accounts file could hold, is
+    // listed as not ready and refused at open, so its key is never read or sent.
+    @Test func aSavedRemotePlainHTTPAccountIsNotReadyAndIsRefused() async throws {
+        let h = try Harness()
+        try h.keys.add("sk-test-123", account: "old.0000aaaa")
+        try h.daemon.accounts.add(Account(name: "old", provider: "api", baseURL: "http://api.example.com/v1",
+                                          keyItem: "old.0000aaaa"))
+        let listed = try await h.client.accounts().last
+        #expect(listed?.status == "not_https")
+        #expect(listed?.setup == "Connect it again with an https address")
+        await #expect(throws: AgentLinkError.self) { _ = try await h.client.open(model: "stub-model", account: "old") }
+    }
+
+    // A redirect is held to the same rule as the address it came from: one to plain http off this Mac is not
+    // followed, so nothing is sent there; one that stays on this Mac is.
+    @Test func aRedirectToRemotePlainHTTPIsNotFollowed() async throws {
+        let stub = try Stub(mode: "redirect-remote")
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-test-123")
+        let id = try await h.client.open(model: "stub-model", account: "stub")
+        let r = await drain(h.client.send(id, "hello"))
+        #expect(r.error?.code == "failed")
+        #expect(r.error?.message == "The server redirected to http://agent-link-redirect.invalid, which is not https; nothing was sent there.")
+        #expect(stub.requests.count == 1)
+
+        let local = try Stub(mode: "redirect-local")
+        let h2 = try Harness()
+        try await addAccount(h2, port: local.port, key: "sk-test-123")
+        let id2 = try await h2.client.open(model: "stub-model", account: "stub")
+        let r2 = await drain(h2.client.send(id2, "hello"))
+        #expect(r2.error == nil)
+        #expect(text(r2.events) == "Stub says: hello")
+        #expect(local.requests.map { $0["path"] as? String } == ["/v1/chat/completions", "/v1/redirected"])
+    }
+
+    // A server that echoes the key in its error body never gets any of it into the error, even where the
+    // shortened message would cut the key.
+    @Test func anEchoedKeyNeverReachesTheError() async throws {
+        let stub = try Stub(mode: "401-echo")
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-test-123")
+        let id = try await h.client.open(model: "stub-model", account: "stub")
+        let r = await drain(h.client.send(id, "hello"))
+        // The body is 290 x's and then "Bearer sk-test-123": the key starts at its 298th character, so cutting to
+        // 300 before redacting would keep "sk-". Redacted first, the cut falls inside the mask instead.
+        #expect(r.error?.message == "HTTP 401: " + String(repeating: "x", count: 290) + "Bearer [ke")
+    }
+
+    // Two agent-link homes share the one login Keychain: an account of the same name in each keeps its own key,
+    // and removing it in one leaves the other's key and server pairing as they were.
+    @Test func twoHomesKeepTheirOwnKeysForTheSameName() async throws {
+        let shared = MemoryKeys()
+        let stub = try Stub()
+        let a = try Harness(keys: shared)
+        let b = try Harness(keys: shared)
+        try await addAccount(a, port: stub.port, key: "sk-home-a")
+        try await addAccount(b, port: stub.port, key: "sk-home-b")
+        _ = try await b.client.collect(Request(id: b.client.nextID(), call: .remove, account: "stub"))
+        #expect(shared.values == ["sk-home-a"])
+        let id = try await a.client.open(model: "stub-model", account: "stub")
+        #expect(await drain(a.client.send(id, "hello")).error == nil)
+        #expect(stub.requests.map { $0["auth_sha256"] as? String } == [sha256("Bearer sk-home-a")])
+    }
+
+    // A reconnect whose accounts file cannot be saved leaves the account with its old address and its old key,
+    // and no new key behind.
+    @Test func aReplacementThatCannotBeSavedKeepsTheOldPair() async throws {
+        let stub = try Stub()
+        let h = try Harness()
+        try await addAccount(h, port: stub.port, key: "sk-old")
+        let before = try saved(h)["stub"]
+        // A folder where the accounts file's replacement is written makes that write fail.
+        try FileManager.default.createDirectory(at: h.home.appendingPathComponent(".accounts.json.new"),
+                                                withIntermediateDirectories: false)
+        let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "stub", provider: "api",
+                                                  baseURL: "https://api.example.com/v1", key: "sk-new")))
+        #expect(r.error?.code == "failed")
+        #expect(try saved(h)["stub"] == before)
+        #expect(h.keys.values == ["sk-old"])
+        let id = try await h.client.open(model: "stub-model", account: "stub")
+        #expect(await drain(h.client.send(id, "hello")).error == nil)
+        #expect(stub.requests.first?["auth_sha256"] as? String == sha256("Bearer sk-old"))
+    }
+
+    // A stream that stops with no finish_reason and no [DONE] is a reply cut off, not a whole one.
     @Test func aStreamThatStopsEarlyIsCutOff() async throws {
         let stub = try Stub(mode: "truncated")
         let h = try Harness()

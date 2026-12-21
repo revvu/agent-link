@@ -41,43 +41,87 @@ public struct OpenAIStyleClient: Sendable {
         return req
     }
 
-    /// The reply's text pieces in order; throws on an HTTP error, naming its status.
+    /// The reply's text pieces in order; throws on an HTTP error, naming its status. The request runs in the
+    /// task that iterates, with no task of its own, so cancelling that task cancels the request, and a task
+    /// already cancelled never starts one.
     public func stream(messages: [[String: String]]) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let (bytes, response) = try await session.bytes(for: request(for: messages))
-                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        var text = ""
-                        for try await line in bytes.lines { text += line; if text.count > 500 { break } }
-                        throw APIError("HTTP \(http.statusCode): \(text.prefix(300))")
-                    }
-                    // Only [DONE] or a choice's finish_reason says the reply is whole; a stream that just stops
-                    // was cut off.
-                    var finished = false
-                    for try await line in bytes.lines {
-                        switch try ServerSentEvents.read(line) {
-                        case .piece(let s, let done): continuation.yield(s); finished = finished || done
-                        case .finished: finished = true
-                        case .done: continuation.finish(); return
-                        case .none: break
-                        }
-                    }
-                    if finished { continuation.finish() } else { throw TruncatedReply() }
-                } catch let error as APIError {
-                    // A server may echo the key back in its error; it never leaves the daemon.
-                    continuation.finish(throwing: APIError(redact(error.description)))
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+        let reader = ReplyReader(client: self, messages: messages)
+        return AsyncThrowingStream { try await reader.next() }
     }
 
     func redact(_ text: String) -> String {
         guard let token, !token.isEmpty else { return text }
         return text.replacingOccurrences(of: token, with: "[key]")
+    }
+}
+
+/// Reads one reply; `next` is called by one iterating task at a time.
+final class ReplyReader: @unchecked Sendable {
+    private let client: OpenAIStyleClient
+    private let messages: [[String: String]]
+    private var lines: AsyncLineSequence<URLSession.AsyncBytes>.AsyncIterator?
+    /// Whether a choice's finish_reason came; with [DONE], the only signs that the reply is whole.
+    private var finished = false
+    private var over = false
+
+    init(client: OpenAIStyleClient, messages: [[String: String]]) {
+        self.client = client
+        self.messages = messages
+    }
+
+    func next() async throws -> String? {
+        do { return try await read() } catch let error as APIError {
+            // A server may echo the key back in its error; it never leaves the daemon.
+            throw APIError(client.redact(error.description))
+        }
+    }
+
+    private func read() async throws -> String? {
+        if over { return nil }
+        if lines == nil {
+            try Task.checkCancellation()
+            let redirects = SecureRedirects()
+            let (bytes, response) = try await client.session.bytes(for: client.request(for: messages), delegate: redirects)
+            if let refused = redirects.refused {
+                throw APIError("The server redirected to \(refused), which is not https; nothing was sent there.")
+            }
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                var text = ""
+                for try await line in bytes.lines { text += line; if text.count > 500 { break } }
+                // Redacted before shortening, so a key cut at the boundary cannot leave its start behind.
+                throw APIError("HTTP \(http.statusCode): \(client.redact(text).prefix(300))")
+            }
+            lines = bytes.lines.makeAsyncIterator()
+        }
+        while let line = try await lines?.next() {
+            switch try ServerSentEvents.read(line) {
+            case .piece(let s, let done): finished = finished || done; return s
+            case .finished: finished = true
+            case .done: over = true; return nil
+            case .none: break
+            }
+        }
+        over = true
+        if finished { return nil }
+        throw TruncatedReply()
+    }
+}
+
+/// Follows a redirect only to an address `isSecure` accepts; any other is refused before a byte goes to it, and
+/// its scheme and host are kept for the error.
+final class SecureRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var refusedURL: String?
+    var refused: String? { lock.withLock { refusedURL } }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        guard let url = request.url, OpenAIStyleClient.isSecure(url) else {
+            let shown = request.url.map { "\($0.scheme ?? "?")://\($0.host ?? "?")" } ?? "an address with no URL"
+            lock.withLock { refusedURL = shown }
+            return nil
+        }
+        return request
     }
 }
 

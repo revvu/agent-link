@@ -4,8 +4,9 @@ import Foundation
 import Security
 import Testing
 
-// The one end-to-end check on the real Claude Code: it runs on Claude Haiku through
-// this Mac's own Claude Code sign-in and costs a few short turns of the plan, so it runs only when asked:
+// The end-to-end checks on the real Claude Code and login Keychain. Each uses something real - the Claude one runs
+// on Claude Haiku through this Mac's own Claude Code sign-in and costs a few short turns of the plan - so each runs
+// only on its own switch:
 //   AGENT_LINK_LIVE=1 make test            (Claude: run, warm session, stop, steer, usage)
 //   AGENT_LINK_LIVE_LOGIN=1 make test      (Claude: a sign-in started up to its link, then cancelled)
 //   AGENT_LINK_LIVE_KEYCHAIN=1 make test   (API key: one throwaway login Keychain item, a stub server on loopback)
@@ -120,11 +121,12 @@ func claudePids(marker: String) -> [String] {
     func start() throws -> (SocketServer, AgentLinkClient, URL) { try LiveClaudeTests().start() }
 
     /// Up to the sign-in link only: the login is cancelled before any code, so no account is signed in and the
-    /// default sign-in is untouched.
+    /// default sign-in is untouched. The account list is read with usage, which reads only agent-link's own
+    /// accounts file: accounts would ask Claude Code for the default sign-in's status.
     @Test func connectReachesTheSignInLinkAndCancellingLeavesNothing() async throws {
         let (server, client, home) = try start()
         defer { server.stop(); try? FileManager.default.removeItem(at: home) }
-        let before = try await client.accounts()
+        let before = try await client.usage().map(\.account)
         var events: [Event] = []
         do {
             for try await e in client.call(Request(id: client.nextID(), call: .connect, account: "e2e-probe", provider: "claude")) {
@@ -138,19 +140,19 @@ func claudePids(marker: String) -> [String] {
         try await Task.sleep(for: .seconds(2))
         let again = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
         defer { again.close() }
-        let after = try await again.accounts()
+        let after = try await again.usage().map(\.account)
         // The sign-in address's query holds a one-time state and challenge; only its start is kept.
         keep("connect", events.map { "\($0.event.rawValue) \($0.url.map { String($0.prefix(40)) + "…" } ?? "")" }
              + ["folder mode while waiting: \(mode.map { String($0, radix: 8) } ?? "none")",
                 "folder after cancel exists: \(FileManager.default.fileExists(atPath: folder.path))",
-                "accounts before: \(before.map { "\($0.name) \($0.status)" })",
-                "accounts after: \(after.map { "\($0.name) \($0.status)" })"])
+                "accounts before: \(before)",
+                "accounts after: \(after)"])
         #expect(events.map(\.event) == [.openURL, .pasteCode])
         #expect(events.first?.url?.hasPrefix("https://claude.com/") == true)
         #expect(mode == 0o700)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(before == ["default"])
         #expect(after == before)
-        #expect(after.first?.status == "ready")
     }
 }
 
@@ -173,18 +175,6 @@ enum LoginKeychain {
          kSecMatchSearchList as String: [try open()]]
     }
 
-    /// Adds the item only if no item has this account; false on a collision.
-    static func addNew(_ account: String, _ value: String) throws -> Bool {
-        var add = try query(account)
-        add.removeValue(forKey: kSecMatchSearchList as String)
-        add[kSecUseKeychain as String] = try open()
-        add[kSecValueData as String] = Data(value.utf8)
-        let status = SecItemAdd(add as CFDictionary, nil)
-        if status == errSecDuplicateItem { return false }
-        guard status == errSecSuccess else { throw KeyStoreError(status: status) }
-        return true
-    }
-
     /// The item's value, nil when there is none; any other failure throws, so a locked Keychain is not a miss.
     static func value(_ account: String) throws -> String? {
         var q = try query(account)
@@ -197,32 +187,51 @@ enum LoginKeychain {
         return String(decoding: data, as: UTF8.self)
     }
 
-    static func delete(_ account: String) {
-        if let q = try? query(account) { SecItemDelete(q as CFDictionary) }
+    /// Deletes the item, then reads again to see it is gone; records an issue naming the item (never its value)
+    /// when it could not be deleted or could not be checked.
+    static func deleteAndCheck(_ account: String) {
+        do {
+            let status = SecItemDelete(try query(account) as CFDictionary)
+            if status != errSecSuccess, status != errSecItemNotFound { throw KeyStoreError(status: status) }
+            if try value(account) != nil { Issue.record("The login Keychain item \(service)/\(account) is still there.") }
+        } catch {
+            Issue.record("Could not delete or check the login Keychain item \(service)/\(account): \(error)")
+        }
     }
 }
 
 @Suite(.serialized, .enabled(if: liveKeychain), .timeLimit(.minutes(1))) struct LiveKeychainTests {
-    /// One item, under an account name no other item has: the test makes it with an add that fails on a
-    /// collision, and deletes only that item, on every way out.
+    /// One item: the daemon adds it under an account name starting e2e-stub- with random letters after, with an
+    /// add that fails if the name is taken, so no other item can be overwritten. Remove deletes it; on every way
+    /// out the test deletes that one item again and checks it is gone.
     @Test func anAPIKeyGoesThroughTheLoginKeychain() async throws {
         let account = "e2e-stub-" + UUID().uuidString.prefix(8).lowercased()
-        let placeholder = "sk-e2e-placeholder-" + UUID().uuidString
-        let created = try LoginKeychain.addNew(account, placeholder)
-        try #require(created, "An item for \(account) was already there; it is left alone.")
-        defer { LoginKeychain.delete(account) }
         let stub = try APITests.Stub()
         let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-live-" + UUID().uuidString.prefix(6))
+        let accountsFile = home.appendingPathComponent("accounts.json")
+        /// The item the accounts file names for the account; nil before connect saved it.
+        func savedItem() -> String? {
+            let saved = (try? Data(contentsOf: accountsFile)).flatMap { try? JSONDecoder().decode([Account].self, from: $0) }
+            return saved?.first { $0.name == account }?.keyItem
+        }
         let daemon = Daemon(home: home, claude: fakeClaude)
         let server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)
         try server.start()
         let client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
-        defer { client.close(); server.stop(); try? FileManager.default.removeItem(at: home) }
+        // Read before the home goes, so the item is known on every way out.
+        var item: String?
+        defer {
+            client.close(); server.stop()
+            if let named = item ?? savedItem() { LoginKeychain.deleteAndCheck(named) }
+            try? FileManager.default.removeItem(at: home)
+        }
         let key = "sk-e2e-" + UUID().uuidString
         _ = try await client.collect(Request(id: client.nextID(), call: .connect, account: account, provider: "api",
                                              baseURL: "http://127.0.0.1:\(stub.port)/v1", key: key))
-        // The daemon replaced the test's own item in place, in the login Keychain under service agent-link.
-        let stored = try LoginKeychain.value(account)
+        item = savedItem()
+        let named = try #require(item)
+        // In the login Keychain under service agent-link, read here by the literal service, not the code under test.
+        let stored = try LoginKeychain.value(named)
         let id = try await client.open(model: "stub-model", account: account)
         let (events, error) = await drain(client.send(id, "hello"))
         let digest = APITests().sha256("Bearer " + key)
@@ -232,9 +241,9 @@ enum LoginKeychain {
             return text.contains(key)
         }
         _ = try await client.collect(Request(id: client.nextID(), call: .remove, account: account))
-        let afterRemove = try LoginKeychain.value(account)
+        let afterRemove = try LoginKeychain.value(named)
         keep("keychain", lines(events) + [
-            "item created by the test with an exclusive add: \(created)",
+            "item the daemon added: agent-link/\(named.prefix(9))…",
             "login Keychain item under service agent-link held the key after connect: \(stored == key)",
             "stub saw Authorization with the key's digest: \(stub.requests.first?["auth_sha256"] as? String == digest)",
             "key found in any file under the home: \(inFiles) (files: \(files))",
