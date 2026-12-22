@@ -387,9 +387,29 @@ func codexSignInDate() -> Date? {
         kept.append("usage: \(oneLine(usage))")
         #expect(usage?.fiveHour != nil || usage?.sevenDay != nil)
 
-        let long = "Count from 1 to 300 in words, one number per line, with nothing else."
-        let stopped = Task { await drain(client.send(id, long)) }
-        try await Task.sleep(for: .seconds(4))
+        let long = "Count from 1 to 100 in words, one number per line, with nothing else."
+        // The stop and the steer go in once the turn's first words arrive, while it runs: a model that answers in
+        // a moment would otherwise end the turn before a stop sent after a fixed wait.
+        func running(_ text: String) async -> (turn: Task<(events: [Event], error: AgentLinkError?), Never>, started: Latch) {
+            let started = Latch()
+            let turn = Task { () -> (events: [Event], error: AgentLinkError?) in
+                var events: [Event] = []
+                do {
+                    for try await e in client.send(id, text) {
+                        events.append(e)
+                        if e.event == .text { started.open() }
+                    }
+                    started.open()
+                    return (events, nil)
+                } catch {
+                    started.open()
+                    return (events, error as? AgentLinkError ?? AgentLinkError(code: "other", message: "\(error)"))
+                }
+            }
+            return (turn, started)
+        }
+        let (stopped, stopStarted) = await running(long)
+        await stopStarted.wait()
         try await client.stop(id)
         let s = await stopped.value
         kept += lines(s.events) + ["app-server pids after the stop: \(appServerPids(of: home))"]
@@ -398,8 +418,8 @@ func codexSignInDate() -> Date? {
         // Stopped through turn/interrupt: the same warm app-server.
         #expect(appServerPids(of: home) == pid)
 
-        let steered = Task { await drain(client.send(id, long)) }
-        try await Task.sleep(for: .seconds(4))
+        let (steered, steerStarted) = await running(long)
+        await steerStarted.wait()
         try await client.steer(id, "Stop counting. Reply with only the word: steered")
         let st = await steered.value
         kept += lines(st.events) + ["app-server pids after the steer: \(appServerPids(of: home))"]
