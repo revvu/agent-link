@@ -105,12 +105,18 @@ public enum Codex {
             return [chosen, config?[key]].compactMap { $0 }.first { $0 != .null }
         }
 
-        /// The config sends the model's and the account's traffic only to OpenAI's own servers.
+        /// The config sends the model's and the account's traffic only to OpenAI's own servers. Codex always
+        /// reports its ChatGPT address, so OpenAI's own counts as unset.
         var throughOpenAI: Bool {
             let provider = setting("model_provider")
+            let chatGPT = setting("chatgpt_base_url")
             return config != nil && (provider == nil || provider?.string == "openai")
-                && setting("openai_base_url") == nil && setting("chatgpt_base_url") == nil
+                && setting("openai_base_url") == nil
+                && (chatGPT == nil || chatGPT?.string.map(Self.openAIChatGPT.contains) == true)
         }
+
+        /// Codex's own ChatGPT address, as codex-cli 0.177.4 reports it when none is configured.
+        static let openAIChatGPT: Set = ["https://chatgpt.com/backend-api/", "https://chatgpt.com/backend-api"]
 
         func status(extraHome: Bool) -> CodexStatus {
             if extraHome, setting("cli_auth_credentials_store")?.string != "file" { return .unsafeHome }

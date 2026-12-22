@@ -94,7 +94,8 @@ between turns, with one ephemeral thread: nothing of it is saved to disk. A requ
 minute ends that app-server. Before anything reaches the account's service (its limits, its thread, each turn),
 the daemon checks with Codex's typed `config/read`, as read for the session's folder, then `account/read`, that the
 account is signed in to a ChatGPT plan through OpenAI's own servers: a config (or the profile it selects) naming
-another model provider, an `openai_base_url` or a `chatgpt_base_url` is `not_plan` before the account is read, since
+another model provider, an `openai_base_url` or a `chatgpt_base_url` other than OpenAI's own
+(`https://chatgpt.com/backend-api/`, which Codex reports when none is set) is `not_plan` before the account is read, since
 reading it can reach the ChatGPT address, and a sign-in with an API key is `not_plan` too; nothing is sent. So is a Codex below codex-cli 0.177.4, as `too_old`, before any app-server starts. It runs with no approvals asked
 (`approvalPolicy` `never`), a read-only sandbox and none of `OPENAI_API_KEY`, `CODEX_API_KEY` or the other variables
 that would make Codex use a key or sign-in other than the account's own. Every request Codex makes of the daemon,
