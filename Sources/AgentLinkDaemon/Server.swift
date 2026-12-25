@@ -1,4 +1,5 @@
 import AgentLink
+import AgentLinkSettings
 import Foundation
 
 /// The daemon's unix socket: mode 0600 inside a 0700 folder, and a peer of any other user is turned away even if

@@ -35,6 +35,8 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     private let claude: String
     private let arguments: [String]
     private let environment: [String: String]
+    /// The account's folder; nil for the default account.
+    private let configDir: URL?
     let folder: URL
     /// Whether `folder` was made for this session (and is removed at close).
     private let ownsFolder: Bool
@@ -58,13 +60,14 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     private let state: Guarded<(process: ClaudeProcess, turn: Turn?, closed: Bool)>
 
     init(id: String, account: String, claude: String, arguments: [String], environment: [String: String],
-         folder: URL, ownsFolder: Bool, usage: UsageStore, interruptGrace: Duration = .seconds(3),
+         configDir: URL?, folder: URL, ownsFolder: Bool, usage: UsageStore, interruptGrace: Duration = .seconds(3),
          history: [HistoryEntry] = [], status: @escaping @Sendable () async -> ClaudeCodeStatus) {
         self.id = id
         self.account = account
         self.claude = claude
         self.arguments = arguments
         self.environment = environment
+        self.configDir = configDir
         self.folder = folder
         self.ownsFolder = ownsFolder
         self.usage = usage
@@ -172,7 +175,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
                 } else {
                     let s = await status()
                     if s != .ready {
-                        emit(.error(requestID, .notReady, s.setupLine ?? s.rawValue))
+                        emit(.error(requestID, .notReady, s.setupLine(configDir: configDir) ?? s.rawValue))
                     } else {
                         emit(Event(id: requestID, event: .cutOff, sessionId: id, reason: "exited"))
                         emit(Event(id: requestID, event: .done, sessionId: id))
@@ -187,7 +190,7 @@ final class ClaudeSession: AgentSession, @unchecked Sendable {
     private func fail(requestID: String, emit: Emit, detail: String) async {
         let s = await status()
         if s != .ready {
-            emit(.error(requestID, .notReady, s.setupLine ?? s.rawValue))
+            emit(.error(requestID, .notReady, s.setupLine(configDir: configDir) ?? s.rawValue))
         } else {
             emit(.error(requestID, .failed, detail))
         }

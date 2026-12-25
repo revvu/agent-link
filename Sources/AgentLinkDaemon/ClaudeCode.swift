@@ -11,12 +11,13 @@ import System
 public enum ClaudeCodeStatus: String, Equatable, Sendable, CaseIterable {
     case notFound = "not_found", tooOld = "too_old", signedOut = "signed_out", ready
 
-    /// What to do, as one line; nil when ready.
-    public var setupLine: String? {
+    /// What to do, as one line; nil when ready. `configDir` is an extra account's folder, nil for the default one.
+    public func setupLine(configDir: URL?) -> String? {
         switch self {
         case .notFound: return "Install Claude Code"
         case .tooOld: return "Update Claude Code"
-        case .signedOut: return "Sign in to Claude Code"
+        case .signedOut:
+            return configDir.map { "Run in a terminal: " + ClaudeCode.signInCommand(configDir: $0) } ?? "Sign in to Claude Code"
         case .ready: return nil
         }
     }
@@ -97,6 +98,13 @@ public enum ClaudeCode {
 
     static func keyed(_ env: [String: String]) -> [Environment.Key: String] {
         Dictionary(uniqueKeysWithValues: env.compactMap { k, v in Environment.Key(rawValue: k).map { ($0, v) } })
+    }
+
+    /// The command that signs an extra account in, for the person to run in their own terminal: Claude Code does the
+    /// whole sign-in, and agent-link sees neither its address nor its code. The folder is spelled exactly as the
+    /// daemon passes it, since Claude Code names an account's Keychain item after that text.
+    public static func signInCommand(configDir: URL) -> String {
+        "CLAUDE_CONFIG_DIR='" + configDir.path.replacingOccurrences(of: "'", with: "'\\''") + "' claude auth login"
     }
 
     // MARK: - Launch

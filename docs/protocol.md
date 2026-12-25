@@ -15,22 +15,20 @@ is unique among a connection's running calls: a second request with the `id` of 
 its `id` when it has one.
 
 Sessions and sign-ins belong to the connection that started them. `send`, `steer`, `stop` and `close` name a
-session of their own connection; another connection's session is `unknown_session`. Only the connection that
-started a sign-in can send its `code`. When a connection closes, its sessions close, its running calls stop and its
+session of their own connection; another connection's session is `unknown_session`. When a connection closes, its sessions close, its running calls stop and its
 sign-ins are cancelled, including any still starting at that moment.
 
 One `connect`, `remove` or `open` of an account runs at a time:
 
-- Starting a Claude or Codex sign-in (`connect` with `provider` `claude` or `codex` and no `code`) is `busy` while
-  anything else of that account runs: a sign-in, an API `connect`, a `remove` or an `open`. It never waits.
-- An API `connect`, a `remove` or an `open` is `busy` while a sign-in of that account runs, and otherwise waits for
+- Starting a Codex sign-in (`connect` with `provider` `codex`) is `busy` while anything else of that account runs: a
+  sign-in, another `connect`, a `remove` or an `open`. It never waits.
+- A Claude or API `connect`, a `remove` or an `open` is `busy` while a sign-in of that account runs, and otherwise waits for
   the one running before it. That holds for an account whose first sign-in has not finished yet, too.
-- Sending a sign-in's `code` is never `busy`: it goes to the sign-in this connection started, or is `bad_request`.
 
 | call | fields | events before `done` |
 | --- | --- | --- |
 | `accounts` | | `accounts` |
-| `connect` | `account`, `provider` (`claude`, `codex` or `api`); api: `baseURL`, `key`; claude, second call: `code` | claude: `open_url`, `paste_code`; codex: `open_url` |
+| `connect` | `account`, `provider` (`claude`, `codex` or `api`); api: `baseURL`, `key` | claude: `run_command`; codex: `open_url` |
 | `remove` | `account` | |
 | `usage` | | `usage` (every Claude and Codex account) |
 | `open` | `model` (optional for Codex); optional `provider`, `account`, `system`, `mcpServers`, `allowedTools`, `cwd`, `effort` | `opened` |
@@ -40,8 +38,8 @@ One `connect`, `remove` or `open` of an account runs at a time:
 | `close` | `sessionId` | |
 | `run` | as `open`, plus `text` | `opened`, then as `send` |
 
-- `provider` is `claude` or `codex`: whose accounts the session may run on. Without `provider` or `account` it is
-  `claude`. `account` pins the session to that account (see Routing); an account of another provider than
+- `provider` is `claude` or `codex`: whose account the session runs on. Without `provider` or `account` it is
+  `claude`. `account` names the account (see Routing); an account of another provider than
   `provider` is `bad_request`. An API account is named by `account` alone and is never routed.
 - `default` is Claude Code's own sign-in and `codex` is Codex's own (`~/.codex`). agent-link never signs either in
   or out: `connect` and `remove` of them are refused. An account named `codex` saved by an earlier version stands
@@ -61,10 +59,23 @@ One `connect`, `remove` or `open` of an account runs at a time:
 
 ### Routing
 
-A session on Claude or Codex runs on one account of that provider at a time, which the daemon picks at `open` and
-names in `opened`'s `account`:
+A session on Claude or Codex runs on one account of that provider at a time, named in `opened`'s `account`. Which one
+depends on whether switching between accounts is on for this Mac.
 
-- A pinned `account` wins while it is healthy: ready, and with room by its last reading.
+Switching is one setting in agent-link's own folder (`settings.json`, `{"switching": true}`), and it is off when the
+file is absent or does not say. Only its owner sets it, with `agent-link switching on` or `off`: no call changes it, and
+`accounts` reports it as `switching`. The daemon reads it at each `open` and each limit, so a change needs no restart.
+
+With switching off:
+
+- The session runs on the `account` it names, else on the provider's own sign-in, `default` or `codex`, whatever room it
+  has. If that account cannot answer, the turns say what is wrong.
+- A turn that ends on the provider's typed limit gets `cut_off` with reason `limit` and no `movedTo`, and the session
+  stays where it is.
+
+With switching on, the daemon picks the account at `open`:
+
+- A named `account` wins while it is healthy: ready, and with room by its last reading.
 - Otherwise the provider's accounts are tried in order, and the first healthy one wins. Each is judged once the
   session holds it, as it is then: one being signed in, no longer ready, or without room (a Codex account's
   reading taken fresh) gives way to the next. The order is the most room first, then the one whose last turn
@@ -78,7 +89,7 @@ names in `opened`'s `account`:
   what is wrong.
 
 When a turn ends on the provider's typed limit (Claude Code's `rejected` rate limit, Codex's `usageLimitExceeded`),
-the account's reading is marked `rejected`, and the session moves to another healthy account of the same provider
+the account's reading is marked `rejected`, and with switching on the session moves to another healthy account of the same provider
 at the turn's end, with the conversation so far, and keeps its `sessionId`. The turn's `done` comes after the move,
 and a `send` before it is refused with `busy`. The turn's `cut_off` with reason `limit` names that account in `movedTo`; without
 `movedTo` no other account could take it, and the session stays where it was. The turn that hit the limit is not
@@ -138,9 +149,20 @@ newer refusal while the refresh runs stands. A turn that started after the mark 
    `open_url` with its `url`: the client opens it in a browser. The daemon never opens one itself.
 5. The call ends with `done` once Codex reports the sign-in finished and the account signed in, or `error`.
 
-A sign-in that does not finish follows the same rules for its folder as a Claude one, below; the folder is signed
-out with `codex logout` in it, and counts as signed out once its sign-in file is gone. `remove` of an extra Codex
-account does the same, then deletes its folder.
+A sign-in that does not finish leaves no account. What happens to the folder depends on how the sign-in ended: with
+success, with a failure, or cut off with neither, as when the connection closed first. One cut off may have saved a
+sign-in.
+
+- An account already saved keeps its folder as it was.
+- After a failure, the folder is deleted if this call made it, and left as it was if it was there before.
+- Cut off, a folder that was there before is left as it was.
+- Otherwise, after success or cut off in a folder this call made, the daemon signs the folder out with `codex logout` in
+  it and deletes it. The folder counts as signed out once its sign-in file is gone; until that is certain it stays, and
+  the `error` names it: `connect` that account again, then `remove` it.
+
+A new account that signs in but cannot be saved is signed out again and its folder deleted, by the same rule.
+
+`remove` of an extra Codex account signs its folder out the same way, then deletes it.
 
 An extra account's folder is `unsafe_home` when it, its sign-in file, its `config.toml`, or agent-link's accounts
 folders above it is a link (Codex follows links, its sign-in file's too when it saves one), when its sign-in file or
@@ -153,22 +175,19 @@ sign-in is listed as `codex` once it is.
 
 ### Signing in an extra Claude account
 
+The person signs in through Claude Code itself, in their own terminal; the daemon and the client see neither the
+sign-in address nor its code.
+
 1. Send `connect` with `provider` `claude` and a new `account` name (lowercase letters, digits and hyphens).
-2. The daemon makes a 0700 folder for the account and runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to it.
-3. The call sends `open_url` with `url`: the client opens it in a browser. The daemon never opens one itself.
-4. When the call sends `paste_code`, send a second `connect` for the same account with `code`.
-5. The first call ends with `done` once Claude Code reports the account signed in, or `error` otherwise.
+2. The daemon makes a 0700 folder for the account and saves the account. It starts no sign-in.
+3. The call sends `run_command` with `command`, the shell command that signs the account in: `claude auth login` with
+   `CLAUDE_CONFIG_DIR` set to the folder. Then it ends with `done`. Show the command to the person to run.
+4. `accounts` lists the account as `signed_out`, with the command in its `setup`, until Claude Code reports it signed in.
 
-A sign-in that does not finish leaves no account. What happens to the folder depends on how the login ended: with
-success, with a failure, or with no exit status, as when the connection closed before it ended. A login with no exit
-status may have saved a sign-in, whether by a pasted code or in the browser alone.
-
-- An account already saved keeps its folder as it was.
-- After a failure, the folder is deleted if this call made it, and left as it was if it was there before.
-- With no exit status, a folder that was there before is left as it was.
-- Otherwise, after success or with no exit status in a folder this call made, the daemon signs the folder out and
-  deletes it. When Claude Code cannot confirm it signed out, the folder stays and the `error` names it: `connect`
-  that account again, then `remove` it.
+`connect` of an account already there gives its command again and keeps its folder and any sign-in in it. A folder left
+by an earlier version is taken in the same way. When the account cannot be saved, a folder this call made is deleted.
+Finish or end the command in the terminal before `remove`: a sign-in that finishes after it is Claude Code's alone, and
+`connect` then `remove` of the same name signs it out.
 
 `remove` of an extra Claude account runs `claude auth logout` with that account's own `CLAUDE_CONFIG_DIR`, then
 deletes its folder. API accounts keep their key in the login Keychain under service `agent-link`; `remove` deletes it.
@@ -186,9 +205,6 @@ item's name together in one write of the accounts file, and only then deletes th
 account never pairs one server's address with another server's key, even when the write fails or the daemon stops
 part way, and two agent-link homes with an account of the same name keep separate keys.
 
-A new Claude account that signs in but cannot be saved is signed out again and its folder deleted. If it cannot be
-signed out for certain, the folder stays and the `error` says so.
-
 When a replaced key's old item cannot be deleted, `connect` still ends with `done`, and that `done` carries a
 `message` naming the unused item (service `agent-link` and its account name, never the key) so it can be deleted
 by hand.
@@ -204,10 +220,10 @@ never taken for absent: the call ends with `error` and nothing is removed.
 | `text` | `text`: the next piece of the reply |
 | `tool_call` | `name`, `input`: a tool the agent called (it runs the tool itself, through the app's MCP server) |
 | `usage` | `usage`: a list of `{account, provider, status, fiveHour, sevenDay, readAt, rejectedAt}` |
-| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit; `movedTo` names the account the session moved to, if any) or `exited` (the agent ended mid-turn, or an API server's stream stopped before it said the reply was finished) |
+| `cut_off` | `reason`: `stopped`, `limit` (the provider refused for its rate limit; `movedTo` names the account the session moved to, if switching is on and one could take it) or `exited` (the agent ended mid-turn, or an API server's stream stopped before it said the reply was finished) |
 | `open_url` | `url` |
-| `paste_code` | |
-| `accounts` | `accounts`: a list of `{name, provider, status, setup, baseURL}` |
+| `run_command` | `command`: a shell command for the person to run in a terminal |
+| `accounts` | `accounts`: a list of `{name, provider, status, setup, baseURL}`; `switching`: whether switching between accounts is on for this Mac |
 | `done` | optional `message`, after `connect`: a note, such as an old key item that could not be deleted |
 | `error` | `code`, `message` |
 

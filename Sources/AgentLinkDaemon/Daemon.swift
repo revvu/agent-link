@@ -1,4 +1,5 @@
 import AgentLink
+import AgentLinkSettings
 import Foundation
 import Subprocess
 import System
@@ -14,6 +15,7 @@ public final class Daemon: @unchecked Sendable {
     public let home: URL
     public let accounts: AccountStore
     public let usage: UsageStore
+    let switching: Switching
     let keys: KeyStoring
     let findClaude: FindClaude
     let findCodex: FindCodex
@@ -28,10 +30,10 @@ public final class Daemon: @unchecked Sendable {
         let owner: Int
     }
 
-    /// A sign-in by its account name: the connection that started it, and its process once started.
+    /// A Codex sign-in by its account name: the connection that started it, and its process once started.
     private struct LoginEntry {
         let owner: Int
-        var login: SignIn?
+        var login: CodexLogin?
     }
 
     /// A Codex account whose turn was refused for a sign-in Codex could not refresh, with the date its sign-in file
@@ -78,6 +80,7 @@ public final class Daemon: @unchecked Sendable {
         self.home = home
         accounts = AccountStore(home: home)
         usage = UsageStore(home: home)
+        switching = Switching(home: home)
         self.keys = keys
         self.run = run
         self.interruptGrace = interruptGrace
@@ -163,7 +166,7 @@ public final class Daemon: @unchecked Sendable {
     /// Closes every session the connection opened and cancels its sign-ins. A session or sign-in still starting
     /// for it is ended as soon as it has started.
     public func closeAll(owner: Int) {
-        let (mine, logins) = state.with { s -> ([AgentSession], [SignIn]) in
+        let (mine, logins) = state.with { s -> ([AgentSession], [CodexLogin]) in
             s.liveOwners.remove(owner)
             let ids = s.sessions.filter { $0.value.owner == owner }.map(\.key)
             let sessions = ids.compactMap { s.take($0) }
@@ -176,7 +179,7 @@ public final class Daemon: @unchecked Sendable {
 
     /// Closes every session and cancels every sign-in, for the daemon's own shutdown; nothing starts after it.
     public func closeEverything() {
-        let (all, logins) = state.with { s -> ([AgentSession], [SignIn]) in
+        let (all, logins) = state.with { s -> ([AgentSession], [CodexLogin]) in
             s.shuttingDown = true
             let ids = Array(s.sessions.keys)
             return (ids.compactMap { s.take($0) }, s.logins.values.compactMap(\.login))
@@ -235,7 +238,7 @@ public final class Daemon: @unchecked Sendable {
         for a in all {
             if a.provider == Provider.claude {
                 let s = await claudeStatus(a)
-                out.append(AccountInfo(name: a.name, provider: a.provider, status: s.rawValue, setup: s.setupLine))
+                out.append(AccountInfo(name: a.name, provider: a.provider, status: s.rawValue, setup: s.setupLine(configDir: accounts.configDir(for: a))))
             } else if a.provider == Provider.codex {
                 let s = await codexStatus(a)
                 out.append(AccountInfo(name: a.name, provider: a.provider, status: s.wire, setup: s.setupLine(account: a.name)))
@@ -254,7 +257,7 @@ public final class Daemon: @unchecked Sendable {
                 }
             }
         }
-        emit(Event(id: r.id, event: .accounts, accounts: out))
+        emit(Event(id: r.id, event: .accounts, accounts: out, switching: switching.isOn))
         emit(Event(id: r.id, event: .done))
     }
 
@@ -277,24 +280,7 @@ public final class Daemon: @unchecked Sendable {
             await connectCodex(name, owner: owner, r, emit)
             await gates.release(name)
         case Provider.claude:
-            if let code = r.code {
-                // Only the connection that started the sign-in may finish it.
-                let login = state.with { s -> ClaudeLogin? in
-                    guard let entry = s.logins[name], entry.owner == owner else { return nil }
-                    return entry.login as? ClaudeLogin
-                }
-                guard let login else {
-                    return emit(.error(r.id, .badRequest, "No sign-in for \(name) is waiting on this connection."))
-                }
-                login.paste(code)
-                return emit(Event(id: r.id, event: .done))
-            }
-            // The gate is taken before anything is made or started, and held until the sign-in is over.
-            guard await gates.tryAcquireSignIn(name) else {
-                return emit(.error(r.id, .busy, "\(name) is being signed in, connected or removed already."))
-            }
-            await connectClaude(name, owner: owner, r, emit)
-            await gates.release(name)
+            await withGate(name, r, emit, refused: ()) { await connectClaude(name, r, emit) }
         case Provider.api:
             guard let base = r.baseURL, let url = URL(string: base), url.host != nil else {
                 return emit(.error(r.id, .badRequest, "connect api needs baseURL."))
@@ -344,8 +330,10 @@ public final class Daemon: @unchecked Sendable {
         emit(Event(id: r.id, event: .done, message: leftover))
     }
 
-    /// Called holding the account's gate.
-    private func connectClaude(_ name: String, owner: Int, _ r: Request, _ emit: @escaping Emit) async {
+    /// Makes and saves the account, then hands the client the command that signs it in. The account is saved before
+    /// it is signed in, so remove can always sign it out, whenever and however the person finishes. Called holding the
+    /// account's gate.
+    private func connectClaude(_ name: String, _ r: Request, _ emit: Emit) async {
         let known: Bool
         do {
             let existing = try accounts.find(name)
@@ -356,89 +344,22 @@ public final class Daemon: @unchecked Sendable {
         } catch {
             return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
         }
-        guard let found = await findClaude() else { return emit(.error(r.id, .notReady, "Install Claude Code")) }
-        // Reserved for this connection before the folder is made or the process started.
-        let reserved = state.with { s -> Bool in
-            guard !s.gone(owner) else { return false }
-            s.logins[name] = LoginEntry(owner: owner, login: nil)
-            return true
-        }
-        guard reserved else { return emit(.error(r.id, .failed, "The connection closed before the sign-in started.")) }
-        // Runs after the login process has ended (it is awaited below), and before the caller frees the gate.
-        defer { state.with { _ = $0.logins.removeValue(forKey: name) } }
+        guard await findClaude() != nil else { return emit(.error(r.id, .notReady, "Install Claude Code")) }
         let folder = accounts.claudeFolder(name)
-        // A folder already there for an account the file does not name may hold an earlier sign-in that was never
-        // saved; this call deletes it only once it is signed out.
+        // A folder already there may hold a sign-in, so it is never deleted here.
         let existed: Bool
         do { existed = try Folders.exists(folder) } catch {
             return emit(.error(r.id, .failed, "Could not check the account's folder: \(error)"))
         }
-        do { try Folders.makePrivate(folder) } catch {
-            return emit(.error(r.id, .failed, "Could not make the account's folder: \(error)"))
-        }
-        var env = ClaudeCode.environment(from: inherited, path: found.path, configDir: folder)
-        // The client opens the address; the daemon, a background agent, never opens a browser itself.
-        env["BROWSER"] = "/usr/bin/true"
-        let login = ClaudeLogin(claude: found.claude, environment: env, folder: folder)
-        // A connection that went while the process started ends the sign-in now.
-        let kept = state.with { s -> Bool in
-            guard !s.gone(owner) else { return false }
-            s.logins[name]?.login = login
-            return true
-        }
-        if !kept { login.cancel() }
-        await withTaskCancellationHandler {
-            for await step in login.steps {
-                switch step {
-                case .openURL(let url): emit(Event(id: r.id, event: .openURL, url: url))
-                case .pasteCode: emit(Event(id: r.id, event: .pasteCode))
-                }
-            }
-        } onCancel: {
-            login.cancel()
-        }
-        // The status is the process's own, read once it has ended, so nothing below runs while it can still write
-        // into the folder. A cancelled call stops reading the steps early, even after Claude Code saved a sign-in.
-        let code = await login.wait()
-        var signedIn = false
-        if code == 0 {
-            signedIn = await ClaudeCode.status(claude: found.claude, configDir: folder, path: found.path,
-                                               inherited: inherited, run: run) == .ready
-        }
-        // Asked again after the last await: a caller that went meanwhile gets no account.
-        let stillWanted = !Task.isCancelled && !state.with { $0.gone(owner) }
-        guard signedIn, stillWanted else {
-            let why = stillWanted ? "The sign-in for \(name) did not finish." : "The call was cancelled before \(name) was saved."
-            // An account that was not there before is left as it was: not signed in, and with no folder unless one
-            // was there before. A login with no exit status may have saved a sign-in, by a pasted code or in the
-            // browser alone, so a folder that was there before stays as it was. A login that exited 0, or a new
-            // folder after one with no status, is deleted only once signed out; when that is uncertain the folder
-            // stays, and connect then remove can still sign it out.
-            if !known {
-                if code == 0 || (code == nil && !existed) {
-                    if let failed = await signOut(folder: folder, found: found) {
-                        return emit(.error(r.id, .failed, "\(why) \(name) may still be signed in (\(failed)): its folder "
-                                           + "stays in \(folder.path); connect \(name) again, then remove it to sign it out."))
-                    }
-                } else if !existed {
-                    try? FileManager.default.removeItem(at: folder)
-                }
-            }
-            return emit(.error(r.id, .failed, why))
-        }
         do {
-            try accounts.add(Account(name: name, provider: Provider.claude))
-            emit(Event(id: r.id, event: .done))
+            try Folders.makePrivate(folder)
+            if !known { try accounts.add(Account(name: name, provider: Provider.claude)) }
         } catch {
-            guard !known else {
-                return emit(.error(r.id, .failed, "\(name) signed in again, but the accounts file could not be saved: \(error)"))
-            }
-            // Not in the accounts file, remove could not reach it, so the sign-in is undone here.
-            let undone = await signOut(folder: folder, found: found) == nil
-            emit(.error(r.id, .failed, "\(name) signed in, but the accounts file could not be saved: \(error). "
-                        + (undone ? "The sign-in was undone; connect it again."
-                                  : "Its sign-in stays in \(folder.path); connect \(name) again to keep or remove it.")))
+            if !existed { try? FileManager.default.removeItem(at: folder) }
+            return emit(.error(r.id, .failed, "Could not save the account: \(error)"))
         }
+        emit(Event(id: r.id, event: .runCommand, command: ClaudeCode.signInCommand(configDir: folder)))
+        emit(Event(id: r.id, event: .done))
     }
 
     /// Signs the folder's account out and deletes the folder. Signed out means logout succeeded, or Claude Code
@@ -600,7 +521,7 @@ public final class Daemon: @unchecked Sendable {
 
     /// Signs an extra Codex account in through OpenAI's app-server sign-in (account/login/start, type chatgpt) in a
     /// folder of its own whose config keeps the sign-in in a file there. Called holding the account's gate. What
-    /// happens to the folder after a sign-in that did not finish follows Claude's rules (docs/protocol.md).
+    /// happens to the folder after a sign-in that did not finish is in docs/protocol.md.
     private func connectCodex(_ name: String, owner: Int, _ r: Request, _ emit: @escaping Emit) async {
         let known: Bool
         do {
@@ -805,9 +726,12 @@ public final class Daemon: @unchecked Sendable {
                 return nil
             }
         }
-        // An unlisted account's provider is known only under its gate, where it is checked against the request's.
-        guard !unlisted, Provider.routed.contains(provider) else {
-            return opened(await openOn(r.account ?? Account.defaultName, provider: unlisted ? r.provider : provider,
+        // With switching off, the account named or else the provider's own sign-in, whatever its room: its turns say
+        // what is wrong. An unlisted account's provider is known only under its gate, where it is checked against the
+        // request's.
+        guard !unlisted, Provider.routed.contains(provider), switching.isOn else {
+            let own = provider == Provider.codex ? Account.codexName : Account.defaultName
+            return opened(await openOn(r.account ?? own, provider: unlisted ? r.provider : provider,
                                        r, owner: owner, id: id, requireRoom: false))
         }
         let order = order(provider, pinned: r.account, excluding: nil, among: all)
@@ -915,10 +839,10 @@ public final class Daemon: @unchecked Sendable {
     /// Moves a routed session to another healthy account of its provider with its conversation, at the end of a turn
     /// that ended on the provider's limit. Each account is tried in the router's order; holding its gate, it is
     /// judged as it is then, its session made with its limits read fresh, and installed, so a removal of it either
-    /// ends the moved session or comes after. The account moved to, or nil.
+    /// ends the moved session or comes after. The account moved to, or nil, as it always is with switching off.
     private func move(_ r: Request, provider: String, from: String, history: [HistoryEntry],
                       install: @escaping @Sendable (AgentSession) -> Bool) async -> String? {
-        guard let all = try? accounts.list() else { return nil }
+        guard switching.isOn, let all = try? accounts.list() else { return nil }
         for candidate in order(provider, pinned: nil, excluding: from, among: all) {
             guard await gates.acquire(candidate.name) else { continue }
             var made: AgentSession?
@@ -1052,14 +976,14 @@ public final class Daemon: @unchecked Sendable {
         }
         guard let claude = await findClaude() else {
             if owns { try? FileManager.default.removeItem(at: folder) }
-            return .failure(OpenFailure(.notReady, ClaudeCodeStatus.notFound.setupLine!))
+            return .failure(OpenFailure(.notReady, ClaudeCodeStatus.notFound.setupLine(configDir: nil)!))
         }
         let configDir = accounts.configDir(for: account)
         let args = ClaudeCode.arguments(model: r.model ?? "", systemPrompt: r.system ?? "", mcpServers: r.mcpServers,
                                         allowedTools: r.allowedTools, effort: r.effort)
         let env = ClaudeCode.environment(from: inherited, path: claude.path, configDir: configDir)
         return .success(ClaudeSession(id: id, account: name, claude: claude.claude, arguments: args, environment: env,
-                                      folder: folder, ownsFolder: owns, usage: usage, interruptGrace: interruptGrace,
+                                      configDir: configDir, folder: folder, ownsFolder: owns, usage: usage, interruptGrace: interruptGrace,
                                       history: history) {
             await ClaudeCode.status(claude: claude.claude, configDir: configDir, path: claude.path,
                                     inherited: inherited, run: run)
@@ -1068,7 +992,7 @@ public final class Daemon: @unchecked Sendable {
 }
 
 /// A Codex sign-in: the app-server running it. Cancelling stops the app-server, which ends its sign-in.
-final class CodexLogin: SignIn, @unchecked Sendable {
+final class CodexLogin: @unchecked Sendable {
     let server: CodexAppServer
     init(server: CodexAppServer) { self.server = server }
     func cancel() { server.stop() }

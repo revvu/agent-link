@@ -117,7 +117,8 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
 
 // Routing through the daemon, with the stand-ins. Intent: a session opens on the account
 // with the most room, unknown counted as room, then the least recently used; a pinned account wins while it is
-// healthy; on a typed no-headroom the session moves to another account of the same provider at the turn's end.
+// healthy; on a typed no-headroom the session moves to another account of the same provider at the turn's end. All of
+// it with switching on; SwitchingTests covers off.
 @Suite(.serialized, .timeLimit(.minutes(1))) struct RoutingTests {
     func codexFolder(_ h: Harness, _ name: String) -> URL { h.home.appendingPathComponent("accounts/codex/\(name)") }
 
@@ -133,7 +134,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aSessionOpensOnTheAccountWithTheMostRoom() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try reportLimits(h.codexHome, used: 80)
         try reportLimits(codexFolder(h, "work"), used: 50)
@@ -146,7 +147,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func anAccountWithNoReadingCountsAsHavingRoom() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try reportLimits(h.codexHome, used: 10)
         try await readLimits(h, "codex")
@@ -154,7 +155,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func withTheSameRoomTheAccountUsedLongestAgoWins() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         // Neither has a reading yet, and neither was used: the first by name.
         let first = try await h.client.openSession(model: nil, provider: "codex")
@@ -167,7 +168,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aHealthyPinnedAccountWinsOverMoreRoom() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try reportLimits(h.codexHome, used: 90)
         try await readLimits(h, "codex")
@@ -175,14 +176,14 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aPinnedAccountThatIsSignedOutGivesWay() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try FileManager.default.removeItem(at: codexFolder(h, "work").appendingPathComponent("auth.json"))
         #expect(try await open(h, account: "work") == "codex")
     }
 
     @Test func aPinnedAccountAtItsLimitGivesWay() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try reportLimits(h.codexHome, used: 100, reached: true)
         try await readLimits(h, "codex")
@@ -190,7 +191,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aCodexSessionAtItsLimitMovesToAnotherCodexAccountWithItsConversation() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, account) = try await h.client.openSession(model: nil, provider: "codex")
         #expect(account == "codex")
@@ -227,14 +228,8 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aClaudeSessionAtItsLimitMovesToAnotherClaudeAccountWithItsConversation() async throws {
-        let h = try Harness()
-        var it = h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "claude")).makeAsyncIterator()
-        while let e = try await it.next() {
-            if e.event == .pasteCode {
-                _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: "work",
-                                                       provider: "claude", code: "good"))
-            }
-        }
+        let h = try Harness(switching: true)
+        try await connectClaude(h, "work")
         let (id, account) = try await h.client.openSession(model: "claude-haiku-5-5")
         #expect(account == "default")
         let hello = await drain(h.client.send(id, "hello"))
@@ -255,7 +250,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: the account a session picks is checked as it is now. One whose fresh limits
     // say it ran out, or one busy with a sign-in, gives way to the next in order.
     @Test func anAccountFoundFullOrBusyGivesWayToTheNext() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         _ = await connectCodex(h, "play")
         try reportLimits(h.codexHome, used: 10)
@@ -276,7 +271,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: a pinned account wins only while it is healthy; one marked to sign in again gives
     // way to another of its provider.
     @Test func aPinnedAccountMarkedToSignInAgainGivesWay() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let id = try await h.client.open(model: nil, account: "codex")
         _ = await drain(h.client.send(id, "UNAUTH"))
@@ -286,7 +281,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: only the typed limit moves a session; any other failure leaves it where it is,
     // even with another account ready.
     @Test func aFailureOtherThanTheLimitDoesNotMoveTheSession() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, account) = try await h.client.openSession(model: nil, account: "codex")
         #expect(account == "codex")
@@ -303,7 +298,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: a turn is the session's until its done, a move included. A second send while
     // the session moves is refused, and the next turn after done runs on the new account with the whole conversation.
     @Test func aSendWhileTheSessionMovesIsRefusedAndTheMoveKeepsTheConversation() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, _) = try await h.client.openSession(model: nil, account: "codex")
         // work answers its handshake slowly, so the move takes a while.
@@ -332,7 +327,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: a session closed while it moves ends there. The account it was moving to gets
     // no thread and none of the conversation, and is free for the next session.
     @Test func aSessionClosedWhileItMovesGivesTheOtherAccountNothing() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, _) = try await h.client.openSession(model: nil, account: "codex")
         try "yes".write(to: codexFolder(h, "work").appendingPathComponent("slow-initialize"), atomically: true, encoding: .utf8)
@@ -362,20 +357,10 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
         return await call.value
     }
 
-    func connectClaude(_ h: Harness, _ name: String) async throws {
-        var it = h.client.call(Request(id: h.client.nextID(), call: .connect, account: name, provider: "claude")).makeAsyncIterator()
-        while let e = try await it.next() {
-            if e.event == .pasteCode {
-                _ = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: name,
-                                                       provider: "claude", code: "good"))
-            }
-        }
-    }
-
     // Intent: an account is judged as it is once the session holds its gate. One that ran
     // out while the session waited for it gives way to a healthy sibling.
     @Test func anAccountThatRanOutWhileTheSessionWaitedGivesWay() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         try await connectClaude(h, "work")
         h.daemon.usage.record(account: "default", status: "allowed", fiveHour: Window(usedPercent: 50, resetsAt: Date().timeIntervalSince1970 + 3600),
                               sevenDay: nil)
@@ -392,7 +377,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: the provider an open resolved is checked against the account as it is under
     // its gate, so an account replaced meanwhile by one of another provider gets no session.
     @Test func anAccountReplacedByAnotherProvidersWhileTheSessionWaitedIsRefused() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         try await connectClaude(h, "work")
         try h.keys.add("sk-test", account: "work.key")
         let client = h.client
@@ -408,7 +393,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     // Intent: the tie goes to the account least recently used, from when its turn started,
     // even before the turn says anything.
     @Test func aTurnCountsAsUseFromItsStartNotItsFirstWords() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, account) = try await h.client.openSession(model: nil, provider: "codex")
         #expect(account == "codex")
@@ -422,7 +407,7 @@ func reportLimits(_ home: URL, used: Double, reached: Bool = false) throws {
     }
 
     @Test func aSessionPinnedToAnAccountOfAnotherProviderIsRefused() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         let r = await drain(h.client.call(Request(id: h.client.nextID(), call: .open, account: "codex", provider: "claude",
                                                   model: "claude-haiku-5-5")))
         #expect(r.error?.code == "bad_request")

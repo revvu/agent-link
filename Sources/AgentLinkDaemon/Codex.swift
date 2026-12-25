@@ -1,4 +1,5 @@
 import AgentLink
+import AgentLinkSettings
 import Foundation
 import Subprocess
 import System

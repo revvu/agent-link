@@ -64,18 +64,17 @@ public enum Call: String, Codable, Sendable, CaseIterable {
 public struct Request: Codable, Equatable, Sendable {
     public var id: String
     public var call: Call
-    /// connect, remove, open, run: which account. On open and run it pins the session to that account while the
-    /// account is healthy; without it the router picks one of the provider's accounts.
+    /// connect, remove, open, run: which account. On open and run without it, the session runs on the provider's own
+    /// sign-in. With switching on, the router picks one of the provider's accounts, and a named one wins while it is
+    /// healthy.
     public var account: String?
-    /// connect: "claude", "codex" or "api". open, run: "claude" or "codex", the provider whose accounts the router
-    /// picks from when no account is named; claude when neither is given.
+    /// connect: "claude", "codex" or "api". open, run: "claude" or "codex", the provider whose account the session
+    /// runs on when none is named; claude when neither is given.
     public var provider: String?
     /// connect with provider api: the server's base URL, for example https://openrouter.ai/api/v1.
     public var baseURL: String?
     /// connect with provider api: the key, saved in the login Keychain and never written to a file.
     public var key: String?
-    /// connect: the code pasted from the sign-in page, sent on a second connect call for the same account.
-    public var code: String?
     /// open, run: the model's full id.
     public var model: String?
     public var system: String?
@@ -94,11 +93,11 @@ public struct Request: Codable, Equatable, Sendable {
     public var text: String?
 
     public init(id: String, call: Call, account: String? = nil, provider: String? = nil, baseURL: String? = nil,
-                key: String? = nil, code: String? = nil, model: String? = nil, system: String? = nil,
+                key: String? = nil, model: String? = nil, system: String? = nil,
                 mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
                 effort: String? = nil, sessionId: String? = nil, text: String? = nil) {
         self.id = id; self.call = call; self.account = account; self.provider = provider; self.baseURL = baseURL
-        self.key = key; self.code = code; self.model = model; self.system = system; self.mcpServers = mcpServers
+        self.key = key; self.model = model; self.system = system; self.mcpServers = mcpServers
         self.allowedTools = allowedTools; self.cwd = cwd; self.effort = effort; self.sessionId = sessionId
         self.text = text
     }
@@ -159,10 +158,10 @@ public enum EventKind: String, Codable, Sendable {
     case usage
     /// The reply ended early; reason says why (stopped, limit, exited).
     case cutOff = "cut_off"
-    /// connect: open this address in a browser to sign in.
+    /// connect codex: open this address in a browser to sign in.
     case openURL = "open_url"
-    /// connect: the sign-in page shows a code; send it back on connect with code.
-    case pasteCode = "paste_code"
+    /// connect claude: the person runs this command in a terminal to sign in.
+    case runCommand = "run_command"
     case accounts
     /// The call ended. Always the last event of a call that did not fail.
     case done
@@ -180,15 +179,19 @@ public struct Event: Codable, Equatable, Sendable {
     public var name: String?
     public var input: JSONValue?
     public var url: String?
+    /// run_command: the shell command, as it is typed.
+    public var command: String?
     public var accounts: [AccountInfo]?
+    /// accounts: whether switching between accounts is on for this Mac.
+    public var switching: Bool?
     /// usage: from a turn, one account; from the usage call, every account.
     public var usage: [Usage]?
     /// cut_off: stopped, limit or exited.
     public var reason: String?
-    /// opened: the account the session runs on, as the router picked it.
+    /// opened: the account the session runs on.
     public var account: String?
-    /// cut_off with reason limit: the account the session moved to for its next turn, when one of the same provider
-    /// had room; nil when it stays where it is.
+    /// cut_off with reason limit: the account the session moved to for its next turn, when switching is on and
+    /// another of the same provider had room; nil when it stays where it is.
     public var movedTo: String?
     /// error: a stable code (see docs/protocol.md).
     public var code: String?
@@ -196,11 +199,12 @@ public struct Event: Codable, Equatable, Sendable {
     public var message: String?
 
     public init(id: String, event: EventKind, sessionId: String? = nil, text: String? = nil, name: String? = nil,
-                input: JSONValue? = nil, url: String? = nil, accounts: [AccountInfo]? = nil, usage: [Usage]? = nil,
-                reason: String? = nil, account: String? = nil, movedTo: String? = nil, code: String? = nil,
+                input: JSONValue? = nil, url: String? = nil, command: String? = nil, accounts: [AccountInfo]? = nil,
+                switching: Bool? = nil, usage: [Usage]? = nil, reason: String? = nil, account: String? = nil, movedTo: String? = nil, code: String? = nil,
                 message: String? = nil) {
         self.id = id; self.event = event; self.sessionId = sessionId; self.text = text; self.name = name
-        self.input = input; self.url = url; self.accounts = accounts; self.usage = usage; self.reason = reason
+        self.input = input; self.url = url; self.command = command; self.accounts = accounts
+        self.switching = switching; self.usage = usage; self.reason = reason
         self.account = account; self.movedTo = movedTo; self.code = code; self.message = message
     }
 

@@ -126,6 +126,12 @@ public final class AgentLinkClient: @unchecked Sendable {
         try await collect(Request(id: nextID(), call: .accounts)).first { $0.event == .accounts }?.accounts ?? []
     }
 
+    /// Whether switching between accounts is on for this Mac; nil from an agentlinkd that does not say. Only its
+    /// owner sets it, with agent-link switching.
+    public func switching() async throws -> Bool? {
+        try await collect(Request(id: nextID(), call: .accounts)).first { $0.event == .accounts }?.switching
+    }
+
     public func usage() async throws -> [Usage] {
         try await collect(Request(id: nextID(), call: .usage)).first { $0.event == .usage }?.usage ?? []
     }
@@ -138,7 +144,7 @@ public final class AgentLinkClient: @unchecked Sendable {
                               allowedTools: allowedTools, cwd: cwd, effort: effort).id
     }
 
-    /// Starts a session warm and gives its id and the account the router picked for it.
+    /// Starts a session warm and gives its id and the account it runs on.
     public func openSession(model: String?, system: String? = nil, account: String? = nil, provider: String? = nil,
                             mcpServers: [String: JSONValue]? = nil, allowedTools: [String]? = nil, cwd: String? = nil,
                             effort: String? = nil) async throws -> (id: String, account: String?) {

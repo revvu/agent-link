@@ -224,7 +224,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     }
 
     @Test func aUsageLimitWithNoOtherAccountCutsTheTurnOffAsLimit() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         let id = try await h.client.open(model: nil, provider: "codex")
         let limited = await drain(h.client.send(id, "LIMIT"))
         #expect(limited.error == nil)
@@ -343,7 +343,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
 
     // Intent: a stop that comes before the prompt is sent sends no prompt.
     @Test func aStopWhileTheAccountIsCheckedSendsNoPrompt() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let id = try await h.client.open(model: nil, account: "codex")
         try mark(h, "slow-config-read")
@@ -413,7 +413,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     // Intent: a typed usage limit keeps the account out of routing, however
     // sparse the readings after it, and a session at its limit with nowhere to go stays where it is.
     @Test func aUsageLimitKeepsTheAccountOutOfRouting() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let (id, account) = try await h.client.openSession(model: nil, account: "codex")
         #expect(account == "codex")
@@ -487,6 +487,84 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         #expect(h.codexLogged("logout").isEmpty)
     }
 
+    // A sign-in whose result and sign-out are both uncertain (here Codex says it finished, but not to a ChatGPT plan,
+    // and the logout fails) keeps its folder, and the error says how to sign it out.
+    @Test func aSignInWhoseSignOutIsUncertainKeepsItsFolder() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/codex/work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for marker in ["keep-signed-in", "api-key"] {
+            try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
+        }
+        let (_, error) = await connectCodex(h, "work")
+        #expect(error?.code == "failed")
+        #expect(error?.message.hasSuffix("connect work again, then remove it to sign it out.") == true)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("auth.json").path))
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
+    }
+
+    /// Lets the stand-in save a sign-in it never reports, then closes the connection. Returns once the sign-in holds
+    /// the account no longer, with remove's answer.
+    private func disconnectAfterASavedSignIn(_ h: Harness, markers: [String]) async throws -> AgentLinkError? {
+        let other = try AgentLinkClient(socket: URL(fileURLWithPath: h.server.path))
+        let folder = h.home.appendingPathComponent("accounts/codex/work")
+        var it = other.call(Request(id: other.nextID(), call: .connect, account: "work", provider: "codex")).makeAsyncIterator()
+        while let e = try await it.next(), e.event != .openURL {}
+        for marker in markers + ["browser-saves"] {
+            try "yes".write(to: folder.appendingPathComponent(marker), atomically: true, encoding: .utf8)
+        }
+        #expect(await h.waitForCodex("sign-in-saved"))
+        other.close()
+        var removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        for _ in 0..<250 where removing.error?.code == "busy" {
+            try await Task.sleep(for: .milliseconds(20))
+            removing = await drain(h.client.call(Request(id: h.client.nextID(), call: .remove, account: "work")))
+        }
+        return removing.error
+    }
+
+    // A sign-in cut off after Codex saved it: a folder the call made is signed out before it is deleted, and kept
+    // when that cannot be confirmed.
+    @Test func aDisconnectAfterTheSignInWasSavedKeepsAFolderItCannotSignOut() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/codex/work")
+        let removing = try await disconnectAfterASavedSignIn(h, markers: ["keep-signed-in"])
+        #expect(removing?.code == "unknown_account")
+        #expect(h.codexLogged("logout").map { $0["codex_home"] as? String } == [folder.path])
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("auth.json").path))
+        #expect(try await h.client.usage().map(\.account) == ["default", "codex"])
+    }
+
+    // The same in a folder that was there before leaves that folder as it was: not signed out and not deleted.
+    @Test func aDisconnectedSignInLeavesAFolderThatWasThereBefore() async throws {
+        let h = try Harness()
+        let folder = h.home.appendingPathComponent("accounts/codex/work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let removing = try await disconnectAfterASavedSignIn(h, markers: [])
+        #expect(removing?.code == "unknown_account")
+        #expect(h.codexLogged("logout").isEmpty)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("auth.json").path))
+    }
+
+    // One sign-in per account at a time, and nothing waits behind one: a second sign-in, a remove or an open of
+    // that account is refused before it starts anything.
+    @Test func aSecondSignInForTheSameAccountIsRefused() async throws {
+        let h = try Harness()
+        let first = h.client.call(Request(id: h.client.nextID(), call: .connect, account: "work", provider: "codex"))
+        var it = first.makeAsyncIterator()
+        while let e = try await it.next(), e.event != .openURL {}
+        for call in [Call.connect, .remove, .open] {
+            let r = await drain(h.client.call(Request(id: h.client.nextID(), call: call, account: "work",
+                                                      provider: call == .remove ? nil : "codex")))
+            #expect(r.error?.code == "busy")
+        }
+        #expect(h.codexLogged("request", method: "account/login/start").count == 1)
+        #expect(h.codexLogged("logout").isEmpty)
+        try "yes".write(to: h.home.appendingPathComponent("accounts/codex/work/browser-done"), atomically: true, encoding: .utf8)
+        while let _ = try await it.next() {}
+        #expect(try await h.client.accounts().map(\.name) == ["default", "codex", "work"])
+    }
+
     @Test func removingACodexAccountLogsOutOnlyItsFolderAndDeletesIt() async throws {
         let h = try Harness()
         _ = await connectCodex(h, "work")
@@ -529,7 +607,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     // kept in a file there. A folder that keeps it elsewhere, or a link to another folder, is refused everywhere
     // and left as it is.
     @Test func anExtraAccountsFolderThatIsNotAgentLinksOwnIsLeftAsItIs() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         let folder = h.home.appendingPathComponent("accounts/codex/work")
         let keyring = "cli_auth_credentials_store = \"keyring\"\n"
@@ -613,7 +691,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     // Intent: agent-link's accounts folder linked elsewhere is not its own either. Its accounts
     // are refused, no account is made there, and what it links to is left as it is.
     @Test func aLinkedAccountsFolderIsNotUsed() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         let outside = h.home.appendingPathComponent("outside")
         let team = outside.appendingPathComponent("team")
         try FileManager.default.createDirectory(at: team, withIntermediateDirectories: true)
@@ -684,7 +762,7 @@ func threadStart(_ h: Harness) -> [String: Any]? {
     // Intent: a refresh shows only that the refusal it was asked about is over. One that
     // answers after a newer refusal leaves the account marked, and a session pinned to it goes elsewhere.
     @Test func aRefreshThatAnswersAfterANewerRefusalLeavesTheAccountMarked() async throws {
-        let h = try Harness()
+        let h = try Harness(switching: true)
         _ = await connectCodex(h, "work")
         try FileManager.default.removeItem(at: h.codexHome.appendingPathComponent("auth.json"))
         try "yes".write(to: h.codexHome.appendingPathComponent("keyring-signed-in"), atomically: true, encoding: .utf8)

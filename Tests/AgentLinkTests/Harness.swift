@@ -1,5 +1,6 @@
 import AgentLink
 @testable import AgentLinkDaemon
+import AgentLinkSettings
 import Foundation
 import Security
 
@@ -36,7 +37,8 @@ final class MemoryKeys: KeyStoring, @unchecked Sendable {
 /// A daemon on a real socket in a fresh scratch home, with the stand-in claude and codex, and a client connected
 /// to it. The environment the agents would inherit sets CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
 /// CODEX_HOME and OPENAI_API_KEY on purpose: the adapters must take them away for the built-in accounts. The
-/// account named codex is the stand-in's scratch `codexHome`, signed in.
+/// account named codex is the stand-in's scratch `codexHome`, signed in. Switching between accounts is off, as on a
+/// new Mac, unless `switching` turns it on.
 final class Harness {
     let home: URL
     let log: URL
@@ -48,7 +50,8 @@ final class Harness {
     let server: SocketServer
     let client: AgentLinkClient
 
-    init(interruptGrace: Duration = .seconds(3), codexAnswerBound: Duration = .seconds(5), keys: MemoryKeys = MemoryKeys()) throws {
+    init(interruptGrace: Duration = .seconds(3), codexAnswerBound: Duration = .seconds(5), keys: MemoryKeys = MemoryKeys(),
+         switching: Bool = false) throws {
         self.keys = keys
         // Short: a socket path holds at most 103 bytes.
         home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
@@ -76,7 +79,11 @@ final class Harness {
         server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: daemon)
         try server.start()
         client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
+        if switching { try setSwitching(true) }
     }
+
+    /// Writes the setting as agent-link switching on and off do.
+    func setSwitching(_ on: Bool) throws { try Switching(home: home).set(on) }
 
     deinit {
         client.close()
@@ -137,3 +144,33 @@ func drain(_ stream: AsyncThrowingStream<Event, Error>) async -> (events: [Event
 }
 
 func text(_ events: [Event]) -> String { events.filter { $0.event == .text }.compactMap(\.text).joined() }
+
+/// Runs a sign-in command as a person's shell does, with the stand-in as the claude on its PATH, typing `code` at the
+/// prompt. The exit status.
+func runInShell(_ h: Harness, _ command: String, code: String) throws -> Int32 {
+    let bin = h.home.appendingPathComponent("bin")
+    if !FileManager.default.fileExists(atPath: bin.path) {
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: bin.appendingPathComponent("claude").path, withDestinationPath: fakeClaude)
+    }
+    let shell = Process(), input = Pipe()
+    shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    shell.arguments = ["-fc", command]
+    shell.environment = ["PATH": bin.path + ":/usr/bin:/bin", "FAKE_CLAUDE_LOG": h.log.path]
+    shell.standardInput = input
+    shell.standardOutput = FileHandle.nullDevice
+    try shell.run()
+    try input.fileHandleForWriting.write(contentsOf: Data((code + "\n").utf8))
+    try input.fileHandleForWriting.close()
+    shell.waitUntilExit()
+    return shell.terminationStatus
+}
+
+/// Adds an extra Claude account and signs it in as its person does: connect gives the command, their shell runs it.
+@discardableResult
+func connectClaude(_ h: Harness, _ name: String, code: String = "good") async throws -> [Event] {
+    let events = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: name, provider: "claude"))
+    guard let command = events.first(where: { $0.event == .runCommand })?.command else { return events }
+    _ = try runInShell(h, command, code: code)
+    return events
+}

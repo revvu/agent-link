@@ -21,7 +21,8 @@ and its [profiles.NAME] sections' ones, over the chatgpt_base_url Codex always r
                      account/rateLimits/read (the home's rate-limits.json, else the recorded reading), thread/start
                      (logs the MCP servers the thread gets once its config overrides apply), thread/inject_items,
                      turn/start, turn/steer, turn/interrupt, account/login/start (account/login/completed follows
-                     when browser-done, or browser-fails, appears in the home).
+                     when browser-done, or browser-fails, appears in the home; browser-saves saves the sign-in
+                     and never says so, as a sign-in cut off just after saving).
                      Words in a turn steer it: REPLAY:FILE writes FILE's recorded notifications with this thread's
                      and turn's ids; SLOW sends one delta, then waits for an interrupt or a steer (IGNORE ignores the
                      interrupt); QUIET sends no words and takes steers without ending the turn; LIMIT ends failed with usageLimitExceeded; UNAUTH with unauthorized; OVERLOAD with
@@ -213,6 +214,10 @@ def watch_login(login_id):
         if os.path.exists(os.path.join(home, "browser-fails")):
             notify("account/login/completed", {"loginId": login_id, "success": False, "error": "denied",
                                                "onboardingEntrypoint": None})
+            return
+        if os.path.exists(os.path.join(home, "browser-saves")):
+            open(auth, "w").write("{}")
+            log("sign-in-saved")
             return
         time.sleep(0.02)
 

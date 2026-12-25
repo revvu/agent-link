@@ -8,7 +8,7 @@ import Testing
 // on Claude Haiku through this Mac's own Claude Code sign-in and costs a few short turns of the plan - so each runs
 // only on its own switch:
 //   AGENT_LINK_LIVE=1 make test            (Claude: warm session, stop, steer; five short Haiku turns)
-//   AGENT_LINK_LIVE_LOGIN=1 make test      (Claude: a sign-in started up to its link, then cancelled)
+//   AGENT_LINK_LIVE_LOGIN=1 make test      (Claude: the command connect gives, run up to its link, then cancelled)
 //   AGENT_LINK_LIVE_KEYCHAIN=1 make test   (API key: one throwaway login Keychain item, a stub server on loopback)
 //   AGENT_LINK_LIVE_CODEX=1 make test      (Codex: six short gpt-6-luna turns on this Mac's own Codex sign-in)
 //   AGENT_LINK_LIVE_CODEX_LOGIN=1 make test (Codex: a sign-in in a scratch folder up to its link, then cancelled)
@@ -111,65 +111,54 @@ func claudePids(marker: String) -> [String] {
 
 /// Starts a real sign-in, so it runs only on its own switch.
 @Suite(.serialized, .enabled(if: liveLogin), .timeLimit(.minutes(3))) struct LiveLoginTests {
-    /// Up to the sign-in link only: the login is cancelled before any code, so no account is signed in and the
-    /// default sign-in is untouched. The account list is read with usage, which reads only agent-link's own
-    /// accounts file: accounts would ask Claude Code for the default sign-in's status.
-    @Test func connectReachesTheSignInLinkAndCancellingLeavesNothing() async throws {
-        // Whether the daemon signs the new folder out depends on how the cancelled login ends: with a failed exit
-        // status the folder could hold no sign-in and is deleted at once; with none it is signed out first. The
-        // live check covers the real login up to its link only, so auth logout and auth status answer from this
-        // stand-in, as a sign-out that succeeded, and the real claude runs only to be found and to start the login.
-        let cleanup = Guarded<[[String]]>([])
+    /// The command connect gives, run by a login shell as the person's terminal does, up to the sign-in link only: it
+    /// is ended before any code, so no account is signed in and the default sign-in is untouched. The account list is
+    /// read with usage, which reads only agent-link's own accounts file: accounts would ask Claude Code for the
+    /// default sign-in's status.
+    @Test func theCommandConnectGivesReachesTheSignInLink() async throws {
+        // Signing the folder out answers from this stand-in, so the real claude runs only to be found and to start the
+        // sign-in.
         let run: ClaudeCode.Run = { executable, arguments, environment in
-            if arguments.starts(with: ["auth", "logout"]) || arguments.starts(with: ["auth", "status"]) {
-                cleanup.with { $0.append(arguments + [environment["CLAUDE_CONFIG_DIR"] ?? "no CLAUDE_CONFIG_DIR"]) }
-                return arguments[1] == "logout" ? (0, "") : (0, #"{"loggedIn": false}"#)
-            }
+            if arguments.first == "auth" { return arguments.last == "logout" ? (0, "") : (0, #"{"loggedIn": false}"#) }
             return await ClaudeCode.run(executable, arguments, environment)
         }
-        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-live-" + UUID().uuidString.prefix(6))
+        // A space in the path, as the real home's Application Support has.
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al live " + UUID().uuidString.prefix(6))
         let server = SocketServer(path: home.appendingPathComponent("agent-link.sock").path, daemon: Daemon(home: home, run: run))
         try server.start()
         let client = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
-        defer { server.stop(); try? FileManager.default.removeItem(at: home) }
-        let before = try await client.usage().map(\.account)
-        var events: [Event] = []
-        do {
-            for try await e in client.call(Request(id: client.nextID(), call: .connect, account: "e2e-probe", provider: "claude")) {
-                events.append(e)
-                if e.event == .pasteCode { break }
-            }
-        } catch {}
-        let folder = home.appendingPathComponent("accounts/claude/e2e-probe")
-        let mode = (try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber)?.intValue
-        client.close()
-        let again = try AgentLinkClient(socket: URL(fileURLWithPath: server.path))
-        defer { again.close() }
-        // The sign-in holds the account until its cleanup has ended; remove is busy until then, and the bound is
-        // past the 15-second limit each cleanup command has.
-        var removing = await drain(again.call(Request(id: again.nextID(), call: .remove, account: "e2e-probe")))
-        for _ in 0..<200 where removing.error?.code == "busy" {
-            try await Task.sleep(for: .milliseconds(200))
-            removing = await drain(again.call(Request(id: again.nextID(), call: .remove, account: "e2e-probe")))
+        defer { client.close(); server.stop(); try? FileManager.default.removeItem(at: home) }
+        let events = try await client.collect(Request(id: client.nextID(), call: .connect, account: "e2e-probe", provider: "claude"))
+        let command = try #require(events.first { $0.event == .runCommand }?.command)
+        let shell = Process(), output = Pipe()
+        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        // exec, so ending the shell's process ends claude.
+        shell.arguments = ["-lic", command.replacingOccurrences(of: " claude auth", with: " exec claude auth")]
+        // No browser window opens on the Mac running the check.
+        shell.environment = ProcessInfo.processInfo.environment.merging(["BROWSER": "/usr/bin/true"]) { $1 }
+        shell.standardInput = Pipe()
+        shell.standardOutput = output
+        try shell.run()
+        let killer = Task { try await Task.sleep(for: .seconds(30)); shell.terminate() }
+        var printed = ""
+        while printed.range(of: #"https://\S+\s"#, options: .regularExpression) == nil {
+            let chunk = output.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            printed += String(decoding: chunk, as: UTF8.self)
         }
-        let after = try await again.usage().map(\.account)
+        shell.terminate()
+        shell.waitUntilExit()
+        killer.cancel()
+        let url = printed.range(of: #"https://\S+"#, options: .regularExpression).map { String(printed[$0]) }
+        let listed = try await client.usage().map(\.account)
+        let removed = await drain(client.call(Request(id: client.nextID(), call: .remove, account: "e2e-probe")))
         // The sign-in address's query holds a one-time state and challenge; only its start is kept.
-        keep("connect", events.map { "\($0.event.rawValue) \($0.url.map { String($0.prefix(40)) + "…" } ?? "")" }
-             + ["folder mode while waiting: \(mode.map { String($0, radix: 8) } ?? "none")",
-                "folder after cancel exists: \(FileManager.default.fileExists(atPath: folder.path))",
-                "cleanup commands answered by the stand-in: \(cleanup.with { $0.map { $0.prefix(2).joined(separator: " ") } })",
-                "remove after cleanup: \(removing.error?.code ?? "no error")",
-                "accounts before: \(before)",
-                "accounts after: \(after)"])
-        #expect(events.map(\.event) == [.openURL, .pasteCode])
-        #expect(events.first?.url?.hasPrefix("https://claude.com/") == true)
-        #expect(mode == 0o700)
-        #expect(removing.error?.code == "unknown_account")
-        // Any cleanup ran on the stand-in and named only this probe's folder.
-        #expect(cleanup.with { $0 }.allSatisfy { $0.count == 3 && $0.last == folder.path })
-        #expect(!FileManager.default.fileExists(atPath: folder.path))
-        #expect(before == ["default", "codex"])
-        #expect(after == before)
+        keep("connect", ["address: \(url.map { String($0.prefix(40)) + "…" } ?? "none")", "listed: \(listed)",
+                         "remove: \(removed.error?.code ?? "no error")"])
+        #expect(url?.hasPrefix("https://claude.com/") == true)
+        #expect(listed == ["default", "codex", "e2e-probe"])
+        #expect(removed.error == nil)
+        #expect(try await client.usage().map(\.account) == ["default", "codex"])
     }
 }
 

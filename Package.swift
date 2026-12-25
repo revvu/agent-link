@@ -20,17 +20,21 @@ let package = Package(
     ],
     targets: [
         .target(name: "AgentLink"),
+        // The settings the daemon reads and only the agent-link command writes, kept out of the client library.
+        .target(name: "AgentLinkSettings"),
         .target(name: "AgentLinkDaemon", dependencies: [
             "AgentLink",
+            "AgentLinkSettings",
             .product(name: "Subprocess", package: "swift-subprocess"),
         ]),
         .executableTarget(name: "agentlinkd", dependencies: ["AgentLinkDaemon"]),
         .executableTarget(name: "agent-link", dependencies: [
             "AgentLink",
+            "AgentLinkSettings",
             .product(name: "ArgumentParser", package: "swift-argument-parser"),
         ]),
         // Fixtures (a stand-in claude and recorded Claude Code streams) are read from the source folder.
-        .testTarget(name: "AgentLinkTests", dependencies: ["AgentLink", "AgentLinkDaemon"], exclude: ["Fixtures"]),
+        .testTarget(name: "AgentLinkTests", dependencies: ["AgentLink", "AgentLinkDaemon", "AgentLinkSettings"], exclude: ["Fixtures"]),
     ],
     swiftLanguageModes: [.v5]
 )
