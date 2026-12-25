@@ -103,6 +103,5 @@ sign-in of a throwaway account in a scratch folder up to its link, then cancels 
 `make install LABEL=<label> AGENT_LINK_HOME=<folder> BIN_DIR=<folder>` installs a second daemon beside the real one,
 on its own socket, for checking an install; `make uninstall` with the same `LABEL` and `BIN_DIR` removes it.
 
-The daemon's log is `~/Library/Logs/agentlinkd.log`. `AGENT_LINK_HOME` moves the socket, the switching setting
-and folders elsewhere, and
+The daemon's log is `~/Library/Logs/agentlinkd.log`. `AGENT_LINK_HOME` moves the socket, the switching setting and folders elsewhere, and
 `AGENT_LINK_CLAUDE` and `AGENT_LINK_CODEX` name Claude Code's and Codex's paths instead of asking the login shell.
