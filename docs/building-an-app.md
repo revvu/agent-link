@@ -162,8 +162,8 @@ else:
 
 ## What to plan for
 
-- **No account is ready.** `open` and `run` end with `not_ready`, and the message says what the person should do. Show it
-  as it is.
+- **No account is ready.** `open`, `send` and `run` can end with `not_ready`, and the message says what the person should
+  do. Show it as it is. Handle it when sending too: a signed-out Claude Code can still answer `open` with `opened`.
 - **The plan's limit.** The turn ends with `cut_off` and reason `limit`. The message was not answered: let the person send
   it again later. If the event has `movedTo`, sending it again now is enough.
 - **The connection owns its sessions.** When your app quits or closes the connection, its sessions close. Nothing is saved,
