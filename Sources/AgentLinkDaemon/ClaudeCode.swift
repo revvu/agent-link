@@ -243,6 +243,8 @@ final class ClaudeProcess: @unchecked Sendable {
         let ended = self.ended
         process = Task.detached {
             defer { ended.with { $0 = true }; output.finish() }
+            guard let stdin = try? AgentInput() else { return }
+            defer { stdin.close() }
             var options = PlatformOptions()
             // Cancelling this task runs the stop sequence: terminate, then kill after the grace period.
             options.teardownSequence = ClaudeProcess.stopSequence
@@ -250,13 +252,11 @@ final class ClaudeProcess: @unchecked Sendable {
                 .path(FilePath(claude)), arguments: Arguments(arguments),
                 environment: .custom(ClaudeCode.keyed(environment)),
                 workingDirectory: FilePath(folder.path), platformOptions: options,
-                input: .inputWriter, output: .sequence, error: .discarded
+                input: .fileDescriptor(stdin.readEnd, closeAfterSpawningProcess: true), output: .sequence, error: .discarded
             ) { execution in
-                let writer = execution.standardInputWriter
-                async let written: Void = {
-                    for await line in toWrite { _ = try? await writer.write(line + "\n") }
-                    try? await writer.finish()
-                }()
+                async let written: Void = stdin.write(toWrite, orStop: {
+                    await execution.teardown(using: ClaudeProcess.stopSequence)
+                })
                 // One JSON object per line; only a line feed ends one (a reply's text may hold other line breaks).
                 let stdout = execution.standardOutput.strings(separatedBy: .unicodeScalarSequence(["\n"]), bufferingPolicy: .unbounded)
                 do {

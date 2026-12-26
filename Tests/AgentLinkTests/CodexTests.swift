@@ -276,6 +276,24 @@ func threadStart(_ h: Harness) -> [String: Any]? {
         #expect(h.codexLogged("request", method: "thread/start").count == 2)
     }
 
+    // Intent (a crash reproduced with a stand-in): an agent that closed its input costs the turn sent to it, never
+    // agentlinkd. Broken, the write ends this process with SIGPIPE, or the turn waits out the answer bound.
+    @Test func aCodexThatClosedItsInputFailsThatTurnAndIsReplacedOnTheNextSend() async throws {
+        let h = try Harness()
+        let other = try await h.client.open(model: nil, provider: "codex")
+        let id = try await h.client.open(model: nil, provider: "codex")
+        #expect(text(await drain(h.client.send(id, "DEAF")).events) == "Reply to: DEAF.")
+        let deaf = try #require(h.codexLogged("request", method: "turn/start").first?["pid"] as? Int)
+        let lost = await drain(h.client.send(id, "lost"))
+        #expect(lost.events.isEmpty)
+        #expect(lost.error == AgentLinkError(code: "failed", message: "Codex ended."))
+        // The one that could not answer is stopped, not left running.
+        #expect(h.codexLogged("ended").contains { $0["pid"] as? Int == deaf && $0["signal"] != nil })
+        #expect(text(await drain(h.client.send(id, "again")).events) == "Reply to: again.")
+        #expect(text(await drain(h.client.send(other, "still here")).events) == "Reply to: still here.")
+        #expect(h.codexLogged("request", method: "thread/start").count == 3)
+    }
+
     func mark(_ h: Harness, _ name: String, in home: URL? = nil) throws {
         try "yes".write(to: (home ?? h.codexHome).appendingPathComponent(name), atomically: true, encoding: .utf8)
     }

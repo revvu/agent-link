@@ -13,7 +13,8 @@ Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
   -p ... stream-json     answers each user line with a small stream. Words in the line steer it:
                          REPLAY:FILE writes FILE's recorded lines; SLOW sends one delta then waits for an interrupt
                          (IGNORE also ignores the interrupt); LIMIT ends on a rejected rate limit and an error result;
-                         BROKEN ends on another error result; DIE exits with no result."""
+                         BROKEN ends on another error result; DIE exits with no result; DEAF closes its input,
+                         then answers and stays alive."""
 import json, os, signal, sys, threading, time
 
 log_path = os.environ.get("FAKE_CLAUDE_LOG")
@@ -90,9 +91,16 @@ def reader():
             out({"type": "control_response", "response": {"subtype": "success", "request_id": o["request_id"]}})
             interrupted.set()
             continue
+        text = o["message"]["content"]
+        # Closed before the answer goes out, so whoever has read the answer finds the input closed.
+        deaf = "DEAF" in text.splitlines()[-1]
+        if deaf:
+            os.close(0)
         with arrived:
-            messages.append(o["message"]["content"])
+            messages.append(text)
             arrived.notify()
+        if deaf:
+            return
     with arrived:
         messages.append(None)
         arrived.notify()

@@ -128,6 +128,24 @@ import Testing
         #expect(h.logged("launch").count == 2)
     }
 
+    // Intent (a crash reproduced with a stand-in): an agent that closed its input costs the turn sent to it, never
+    // agentlinkd. Broken, the write ends this process with SIGPIPE, or the turn waits for good.
+    @Test func aClaudeThatClosedItsInputFailsThatTurnAndIsReplacedOnTheNextSend() async throws {
+        let h = try Harness()
+        let other = try await h.client.open(model: "claude-haiku-5-5")
+        let id = try await h.client.open(model: "claude-haiku-5-5")
+        #expect(text(await drain(h.client.send(id, "DEAF")).events) == "Reply to: DEAF.")
+        let deaf = try #require(h.logged("input").first?["pid"] as? Int)
+        let lost = await drain(h.client.send(id, "lost"))
+        #expect(lost.events.map(\.event) == [.cutOff, .done])
+        #expect(lost.events.first?.reason == "exited")
+        // The one that could not answer is stopped, not left running.
+        #expect(h.logged("ended").compactMap { $0["pid"] as? Int } == [deaf])
+        #expect(text(await drain(h.client.send(id, "again")).events) == "Reply to: again.")
+        #expect(text(await drain(h.client.send(other, "still here")).events) == "Reply to: still here.")
+        #expect(h.logged("launch").count == 3)
+    }
+
     @Test func aRejectedRateLimitCutsTheReplyOffAsLimit() async throws {
         let h = try Harness()
         let id = try await h.client.open(model: "claude-haiku-5-5")

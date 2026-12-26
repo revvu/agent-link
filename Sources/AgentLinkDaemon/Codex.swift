@@ -467,19 +467,19 @@ final class CodexAppServer: @unchecked Sendable {
                 for w in waiting { w.resume(throwing: CodexEnded()) }
                 out.finish()
             }
+            guard let stdin = try? AgentInput() else { return }
+            defer { stdin.close() }
             var options = PlatformOptions()
             options.teardownSequence = ClaudeProcess.stopSequence
             _ = try? await Subprocess.run(
                 .path(FilePath(codex)), arguments: ["app-server"],
                 environment: .custom(ClaudeCode.keyed(environment)),
                 workingDirectory: FilePath(folder.path), platformOptions: options,
-                input: .inputWriter, output: .sequence, error: .discarded
+                input: .fileDescriptor(stdin.readEnd, closeAfterSpawningProcess: true), output: .sequence, error: .discarded
             ) { execution in
-                let writer = execution.standardInputWriter
-                async let written: Void = {
-                    for await line in toWrite { _ = try? await writer.write(line + "\n") }
-                    try? await writer.finish()
-                }()
+                async let written: Void = stdin.write(toWrite, orStop: {
+                    await execution.teardown(using: ClaudeProcess.stopSequence)
+                })
                 let stdout = execution.standardOutput.strings(separatedBy: .unicodeScalarSequence(["\n"]), bufferingPolicy: .unbounded)
                 do {
                     for try await line in stdout {

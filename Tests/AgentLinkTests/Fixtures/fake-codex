@@ -28,7 +28,8 @@ and its [profiles.NAME] sections' ones, over the chatgpt_base_url Codex always r
                      interrupt); QUIET sends no words and takes steers without ending the turn; LIMIT ends failed with usageLimitExceeded; UNAUTH with unauthorized; OVERLOAD with
                      serverOverloaded, in UNAUTH's words, so only the typed field tells them apart; ASK asks to
                      run a command and logs the answer it got; RUN starts a commandExecution item; SIGNIN saves the
-                     sign-in file anew (a new sign-in) before the turn ends; DIE exits."""
+                     sign-in file anew (a new sign-in) before the turn ends; DIE exits; DEAF closes its
+                     input, then answers and stays alive."""
 import json, os, signal, sys, threading, time, uuid
 
 log_path = os.environ.get("FAKE_CODEX_LOG")
@@ -280,8 +281,14 @@ for line in sys.stdin:
             continue
         turn = {"id": str(uuid.uuid4()), "interrupted": threading.Event(), "steers": [], "steered": threading.Event()}
         text = params["input"][0]["text"]
+        # Closed before the answer goes out, so whoever has read the answer finds the input closed.
+        deaf = "DEAF" in text
+        if deaf:
+            os.close(0)
         reply({"turn": {"id": turn["id"], "items": [], "status": "inProgress", "error": None}})
         threading.Thread(target=run_turn, args=(turn["id"], text), daemon=True).start()
+        while deaf:
+            signal.pause()
     elif method == "turn/steer":
         if params.get("expectedTurnId") != turn["id"]:
             refuse(-32600, "no active turn")
