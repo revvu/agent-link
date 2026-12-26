@@ -23,7 +23,8 @@ Both examples run as they are, and every turn is a turn of your plan. They name 
 ## Swift: a chat that stays warm
 
 One session answers every line you type, so the agent starts once and remembers the conversation. Put these two files in
-a new folder and run `swift run`.
+a new folder and run `swift run`. To build without running, name the product: `swift build --product chat`. A plain
+`swift build` also compiles a plugin of one of agent-link's dependencies, which the Command Line Tools cannot link.
 
 `Package.swift`:
 

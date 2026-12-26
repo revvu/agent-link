@@ -57,8 +57,10 @@ that. As their pages read on Dec 24, 2026:
   [does not permit](https://code.claude.com/docs/en/legal-and-compliance) other apps to offer Claude.ai login or to route
   requests through plan credentials on behalf of their users, and tells developers of products to use API keys. An app
   for other people that runs on their Claude plans is a grey area.
-- **OpenAI** lets [local and open-source apps](https://learn.chatgpt.com/docs/auth) keep using the Codex sign-in that
-  agent-link uses, but not commercial or hosted services.
+- **OpenAI** lets local and open-source apps
+  [keep using the Codex sign-in](https://developers.openai.com/codex/app-server#auth-endpoints) that agent-link uses, and
+  recommends that they move to its newer Sign in with ChatGPT. It has never allowed the first in commercial or hosted
+  services.
 
 If you build a product, API keys are the route both providers document. This is one reading of their rules, not legal
 advice; check them yourself.
