@@ -59,7 +59,8 @@ import Testing
     // Intent (a bug: a client that closed while agentlinkd was still looking for Claude Code left an account and its
     // folder behind): nothing is made for a connection that has gone.
     @Test func aConnectionThatClosesWhileClaudeCodeIsLookedForLeavesNoAccount() async throws {
-        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("al-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         let (found, find) = AsyncStream<Void>.makeStream()
