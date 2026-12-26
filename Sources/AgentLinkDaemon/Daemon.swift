@@ -280,7 +280,7 @@ public final class Daemon: @unchecked Sendable {
             await connectCodex(name, owner: owner, r, emit)
             await gates.release(name)
         case Provider.claude:
-            await withGate(name, r, emit, refused: ()) { await connectClaude(name, r, emit) }
+            await withGate(name, r, emit, refused: ()) { await connectClaude(name, owner: owner, r, emit) }
         case Provider.api:
             guard let base = r.baseURL, let url = URL(string: base), url.host != nil else {
                 return emit(.error(r.id, .badRequest, "connect api needs baseURL."))
@@ -331,9 +331,9 @@ public final class Daemon: @unchecked Sendable {
     }
 
     /// Makes and saves the account, then hands the client the command that signs it in. The account is saved before
-    /// it is signed in, so remove can always sign it out, whenever and however the person finishes. Called holding the
-    /// account's gate.
-    private func connectClaude(_ name: String, _ r: Request, _ emit: Emit) async {
+    /// it is signed in, so remove can sign out whatever it holds by then; a sign-in that finishes after a remove stays
+    /// until connect and remove of the same name. Called holding the account's gate.
+    private func connectClaude(_ name: String, owner: Int, _ r: Request, _ emit: Emit) async {
         let known: Bool
         do {
             let existing = try accounts.find(name)
@@ -345,6 +345,10 @@ public final class Daemon: @unchecked Sendable {
             return emit(.error(r.id, .failed, "Could not read the accounts file: \(error)"))
         }
         guard await findClaude() != nil else { return emit(.error(r.id, .notReady, "Install Claude Code")) }
+        // The connection may have closed while Claude Code was looked for: nothing is made for a caller that has gone.
+        guard !state.with({ $0.gone(owner) }) else {
+            return emit(.error(r.id, .failed, "The connection closed before the account was made."))
+        }
         let folder = accounts.claudeFolder(name)
         // A folder already there may hold a sign-in, so it is never deleted here.
         let existed: Bool

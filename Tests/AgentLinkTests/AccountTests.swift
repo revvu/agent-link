@@ -56,6 +56,33 @@ import Testing
         #expect(try await h.client.accounts().map(\.name) == ["default", "codex"])
     }
 
+    // Intent (a bug: a client that closed while agentlinkd was still looking for Claude Code left an account and its
+    // folder behind): nothing is made for a connection that has gone.
+    @Test func aConnectionThatClosesWhileClaudeCodeIsLookedForLeavesNoAccount() async throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("al-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (found, find) = AsyncStream<Void>.makeStream()
+        // The login shell's answer, held back until the connection has closed.
+        let daemon = Daemon(home: home, codex: fakeCodex, keys: MemoryKeys(), run: { _, _, _ in
+            for await _ in found {}
+            return (0, "__PATH__/usr/bin\n/usr/bin/true\n")
+        })
+        daemon.opened(owner: 1)
+        let events = Guarded<[Event]>([])
+        let call = Task {
+            await daemon.handle(Request(id: "c1", call: .connect, account: "work", provider: "claude"), owner: 1) { e in
+                events.with { $0.append(e) }
+            }
+        }
+        daemon.closeAll(owner: 1)
+        find.finish()
+        await call.value
+        #expect(events.with { $0.map(\.event) } == [.error])
+        #expect(try AccountStore(home: home).find("work") == nil)
+        #expect(!FileManager.default.fileExists(atPath: home.appendingPathComponent("accounts/claude/work").path))
+    }
+
     @Test func theDefaultAccountIsNeverSignedInOrOut() async throws {
         let h = try Harness()
         let connected = await drain(h.client.call(Request(id: h.client.nextID(), call: .connect, account: "default",
