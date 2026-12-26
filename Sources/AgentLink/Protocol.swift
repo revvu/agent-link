@@ -271,7 +271,9 @@ public final class SocketLine: @unchecked Sendable {
             return data.withUnsafeBytes { raw -> Bool in
                 var offset = 0
                 while offset < raw.count {
-                    let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    // MSG_NOSIGNAL on each send, not SO_NOSIGPIPE once on the socket: macOS refuses that option
+                    // (EINVAL) when the other end has already closed, and SIGPIPE would then end the process.
+                    let n = Darwin.send(fd, raw.baseAddress! + offset, raw.count - offset, MSG_NOSIGNAL)
                     if n < 0, errno == EINTR { continue }
                     if n <= 0 {
                         if offset > 0 { shutdown() }

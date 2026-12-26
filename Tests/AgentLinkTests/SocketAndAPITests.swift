@@ -109,6 +109,18 @@ import Testing
         #expect(event.id == "x1")
         #expect(event.code == "bad_request")
     }
+
+    // Intent (a bug: an app that closed early ended agentlinkd, and an agentlinkd that closed early ended the app):
+    // the client and the daemon both write through SocketLine, and a write after the other end closed only fails.
+    // Without that, SIGPIPE ends this test process.
+    @Test func aWriteAfterTheOtherEndClosedFailsAndTheProcessGoesOn() throws {
+        var ends: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)
+        close(ends[1])
+        let line = SocketLine(fd: ends[0])
+        defer { line.close() }
+        #expect(!line.write(try Wire.line(Request(id: "x1", call: .accounts))))
+    }
 }
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct APITests {

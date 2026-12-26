@@ -198,6 +198,8 @@ public final class AgentLinkClient: @unchecked Sendable {
             throw AgentLinkError(code: AgentLinkError.notRunningCode,
                                  message: "agentlinkd is not running (nothing listens at \(path)).")
         }
+        // Only for a caller that writes to the descriptor itself, and refused when the other end has already closed;
+        // SocketLine does not depend on it.
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         return fd
