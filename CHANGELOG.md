@@ -14,3 +14,4 @@ The first version.
 - Sessions stay warm between turns and can be steered and stopped, and an app can give the agent its own tools as MCP
   servers.
 - Switching between a provider's accounts is off until the Mac's owner turns it on.
+- A connection whose other end has closed ends alone: a write to it never ends your app or `agentlinkd`.
