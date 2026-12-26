@@ -3,10 +3,16 @@
 One daemon per Mac that lets any app ask an AI agent through the accounts you already have: an app sends a prompt
 and its own tools, and agent-link runs the agent on the right account and streams the reply back.
 
+It is for people building Mac apps, scripts and tools that want an agent without handling sign-ins, tokens or a
+provider's API. [Building an app](docs/building-an-app.md) has a Swift and a Python example to start from.
+
+agent-link is an independent project, not affiliated with Anthropic or OpenAI.
+
 - **agentlinkd** runs as a LaunchAgent and listens on a private unix socket
   (`~/Library/Application Support/agent-link/agent-link.sock`, mode 0600), one JSON object per line.
   [docs/protocol.md](docs/protocol.md) is the protocol's one description.
 - **agent-link** is its command line: `accounts`, `connect`, `remove`, `switching`, `usage` and `ask`.
+  `agent-link --version` says which version is installed.
 - **AgentLink** is the Swift client library (Foundation only) that apps link.
 
 ```mermaid
@@ -16,6 +22,46 @@ flowchart LR
   D -->|codex app-server, JSON-RPC| X[Codex: your ~/.codex, or one CODEX_HOME per extra account]
   D -->|HTTPS, chat/completions| A[OpenAI-style server: key from the login Keychain]
 ```
+
+## Set up
+
+You need:
+
+- macOS 26 and the Command Line Tools with Swift 6.2 or later (`xcode-select --install`); Xcode is not needed;
+- an account to ask through, any one of:
+  - [Claude Code](https://code.claude.com/docs/en/setup) 2.1.322 or later, signed in;
+  - [Codex](https://learn.chatgpt.com/docs/codex/cli) (codex-cli) 0.177.4 or later, signed in with ChatGPT;
+  - a key for an OpenAI-style server.
+
+```
+git clone https://github.com/revvu/agent-link.git
+cd agent-link
+make install                          # builds, copies both programs to ~/.local/bin and starts agentlinkd
+export PATH="$HOME/.local/bin:$PATH"  # if your shell does not look there yet
+agent-link accounts                   # default (Claude) or codex should say ready
+agent-link ask "What day is it?"
+```
+
+`make uninstall` stops agentlinkd and removes both programs. It leaves the [stored files](#what-is-stored-where), so
+`agent-link remove` any accounts you added first.
+
+## Who pays, and the providers' rules
+
+Every turn uses the plan of the account it runs on, or the API key's money. agent-link adds no charge and has no account
+of its own. Any program running as you can use it: see [SECURITY.md](SECURITY.md).
+
+You use Claude Code and Codex under your own agreement with Anthropic or OpenAI, and agent-link's license changes none of
+that. As their pages read on Dec 24, 2026:
+
+- **Anthropic** lets you sign in to the unmodified Claude Code, which agent-link runs, with your own plan. It
+  [does not permit](https://code.claude.com/docs/en/legal-and-compliance) other apps to offer Claude.ai login or to route
+  requests through plan credentials on behalf of their users, and tells developers of products to use API keys. An app
+  for other people that runs on their Claude plans is a grey area.
+- **OpenAI** lets [local and open-source apps](https://learn.chatgpt.com/docs/auth) keep using the Codex sign-in that
+  agent-link uses, but not commercial or hosted services.
+
+If you build a product, API keys are the route both providers document. This is one reading of their rules, not legal
+advice; check them yourself.
 
 ## Accounts
 
@@ -82,26 +128,27 @@ agent-link ask --json "What day is it?"     # one event per line, for programs i
 agent-link usage
 ```
 
-## Build, test, install
+## What is stored where
 
-Needs macOS 26 and the Command Line Tools (no Xcode).
+| what | where |
+| --- | --- |
+| Claude Code's and Codex's own sign-ins | where Claude Code and Codex keep them; agent-link never reads a token |
+| an extra account's folder | `accounts/claude/<name>` or `accounts/codex/<name>` in agent-link's folder |
+| API keys | the login Keychain, under service `agent-link` |
+| account names, providers and server addresses | `accounts.json` in agent-link's folder |
+| the last usage readings | `usage.json` in agent-link's folder |
+| the switching setting | `settings.json` in agent-link's folder |
+| a session's working folder, when the app names none | `sessions/<id>` in agent-link's folder, deleted when the session closes |
+| the daemon's log | `~/Library/Logs/agentlinkd.log` |
 
-```
-make test        # the stand-in claude and codex replay recorded streams; no Claude or Codex call
-make install     # copies agentlinkd and agent-link to ~/.local/bin and loads the LaunchAgent
-make uninstall
-```
+agent-link's folder is `~/Library/Application Support/agent-link`. Prompts and replies are not saved in it.
 
-`AGENT_LINK_LIVE=1 make test` adds the end-to-end check on the real Claude Code, on Claude Haiku, through this
-Mac's own sign-in: a few short turns of the plan. `AGENT_LINK_LIVE_LOGIN=1 make test` runs the command
-`connect claude` gives for a throwaway account up to Claude Code's sign-in link, then cancels it. `AGENT_LINK_LIVE_KEYCHAIN=1 make test` checks the API-key path
-with one throwaway login Keychain item, which agentlinkd adds under an account name no other item has and deletes
-at the end, and a stub server on loopback. `AGENT_LINK_LIVE_CODEX=1 make test` runs six short turns of Codex's
-gpt-6-luna through this Mac's own Codex sign-in, and `AGENT_LINK_LIVE_CODEX_LOGIN=1 make test` starts a Codex
-sign-in of a throwaway account in a scratch folder up to its link, then cancels it.
+`AGENT_LINK_HOME` puts that folder, the socket included, elsewhere. `AGENT_LINK_CLAUDE` and `AGENT_LINK_CODEX` name
+Claude Code's and Codex's paths instead of asking the login shell.
 
-`make install LABEL=<label> AGENT_LINK_HOME=<folder> BIN_DIR=<folder>` installs a second daemon beside the real one,
-on its own socket, for checking an install; `make uninstall` with the same `LABEL` and `BIN_DIR` removes it.
+## Contributing and license
 
-The daemon's log is `~/Library/Logs/agentlinkd.log`. `AGENT_LINK_HOME` moves the socket, the switching setting and folders elsewhere, and
-`AGENT_LINK_CLAUDE` and `AGENT_LINK_CODEX` name Claude Code's and Codex's paths instead of asking the login shell.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test a change and what is in scope,
+[SECURITY.md](SECURITY.md) how to report a security problem, and [CHANGELOG.md](CHANGELOG.md) what each version changes.
+
+agent-link is under the [MIT license](LICENSE), copyright 2026 revvu.

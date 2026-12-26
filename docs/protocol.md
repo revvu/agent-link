@@ -6,6 +6,24 @@ of any other user. Each side writes one JSON object per line, ended by a line fe
 
 The Swift types in `Sources/AgentLink/Protocol.swift` are this document in code; the two must agree.
 
+## Stability
+
+This describes agent-link 0.1. The protocol carries no version of its own: `agent-link --version` gives the version of
+the command, which `make install` installs together with the daemon.
+
+Until 1.0, the middle number is the one that may break an app:
+
+- **0.1.0 to 0.1.1** keeps every call, event, field and error code here, with its meaning. It may add optional request
+  fields, event fields, account statuses and error codes.
+- **0.1 to 0.2** may add calls and kinds of event, and may change or remove anything. The
+  [changelog](../CHANGELOG.md) says what an app has to change.
+
+So an app should ignore event fields it does not know, and treat an unknown error code as `failed` and an unknown account
+status as not ready. The words of a `message` or `setup` are for people and may change at any time.
+
+The Swift library's public types follow the same rule. What Claude Code, Codex and the models do is theirs to change, and
+the agent-link files under its folder are not part of the protocol.
+
 ## Requests
 
 Every request has an `id` the client chooses and a `call`. Every event that answers it carries the same `id`, so

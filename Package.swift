@@ -14,7 +14,8 @@ let package = Package(
         .executable(name: "agent-link", targets: ["agent-link"]),
     ],
     dependencies: [
-        // Exact pins.
+        // Exact, so a new release of either reaches the daemon only by a change here. An app that links AgentLink
+        // needs neither.
         .package(url: "https://github.com/apple/swift-argument-parser.git", exact: "1.6.1"),
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", exact: "1.0.2"),
     ],
@@ -34,7 +35,10 @@ let package = Package(
             .product(name: "ArgumentParser", package: "swift-argument-parser"),
         ]),
         // Fixtures (a stand-in claude and recorded Claude Code streams) are read from the source folder.
-        .testTarget(name: "AgentLinkTests", dependencies: ["AgentLink", "AgentLinkDaemon", "AgentLinkSettings"], exclude: ["Fixtures"]),
+        .testTarget(name: "AgentLinkTests", dependencies: [
+            "AgentLink", "AgentLinkDaemon", "AgentLinkSettings", "agent-link",
+            .product(name: "ArgumentParser", package: "swift-argument-parser"),
+        ], exclude: ["Fixtures"]),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -11,6 +11,7 @@ struct AgentLinkCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent-link",
         abstract: "Talk to agentlinkd: accounts, sign-ins, switching, usage and one-shot questions.",
+        version: "0.1.0",
         subcommands: [Accounts.self, Connect.self, Remove.self, SwitchingCommand.self, UsageCommand.self, Ask.self]
     )
 }
