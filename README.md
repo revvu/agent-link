@@ -47,9 +47,9 @@ Then ask your first question, the way that matches your account:
 agent-link ask "What day is it?"                    # Claude Code
 agent-link ask --provider codex "What day is it?"   # Codex
 
-# a key for an OpenAI-style server: save it once, then name the account and one of the server's models
-agent-link connect api mine --base-url https://openrouter.ai/api/v1
-agent-link ask --account mine --model <model> "What day is it?"
+# a key for an OpenAI-style server: give the URL of the server that issued the key, which is where the key is sent
+agent-link connect api mine --base-url <url>        # asks for the key; save it once
+agent-link ask --account mine --model <model> "What day is it?"   # a model that server offers
 ```
 
 `make uninstall` stops agentlinkd and removes both programs. It leaves the [stored files](#what-is-stored-where), so
