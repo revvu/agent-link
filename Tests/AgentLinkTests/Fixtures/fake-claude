@@ -14,7 +14,7 @@ Every launch and input is logged as one JSON line to $FAKE_CLAUDE_LOG.
                          REPLAY:FILE writes FILE's recorded lines; SLOW sends one delta then waits for an interrupt
                          (IGNORE also ignores the interrupt); LIMIT ends on a rejected rate limit and an error result;
                          BROKEN ends on another error result; DIE exits with no result; DEAF closes its input,
-                         then answers and stays alive."""
+                         then answers and stays alive for 90 seconds."""
 import json, os, signal, sys, threading, time
 
 log_path = os.environ.get("FAKE_CLAUDE_LOG")
@@ -99,8 +99,10 @@ def reader():
         with arrived:
             messages.append(text)
             arrived.notify()
+        # Bounded, so a crashed test leaves no stand-in behind for good.
         if deaf:
-            return
+            time.sleep(90)
+            break
     with arrived:
         messages.append(None)
         arrived.notify()

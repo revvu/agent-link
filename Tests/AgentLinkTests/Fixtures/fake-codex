@@ -29,7 +29,7 @@ and its [profiles.NAME] sections' ones, over the chatgpt_base_url Codex always r
                      serverOverloaded, in UNAUTH's words, so only the typed field tells them apart; ASK asks to
                      run a command and logs the answer it got; RUN starts a commandExecution item; SIGNIN saves the
                      sign-in file anew (a new sign-in) before the turn ends; DIE exits; DEAF closes its
-                     input, then answers and stays alive."""
+                     input, then answers and stays alive for 90 seconds."""
 import json, os, signal, sys, threading, time, uuid
 
 log_path = os.environ.get("FAKE_CODEX_LOG")
@@ -287,8 +287,10 @@ for line in sys.stdin:
             os.close(0)
         reply({"turn": {"id": turn["id"], "items": [], "status": "inProgress", "error": None}})
         threading.Thread(target=run_turn, args=(turn["id"], text), daemon=True).start()
-        while deaf:
-            signal.pause()
+        # Bounded, so a crashed test leaves no stand-in behind for good.
+        if deaf:
+            time.sleep(90)
+            break
     elif method == "turn/steer":
         if params.get("expectedTurnId") != turn["id"]:
             refuse(-32600, "no active turn")
