@@ -155,7 +155,9 @@ func claudePids(marker: String) -> [String] {
         // The sign-in address's query holds a one-time state and challenge; only its start is kept.
         keep("connect", ["address: \(url.map { String($0.prefix(40)) + "…" } ?? "none")", "listed: \(listed)",
                          "remove: \(removed.error?.code ?? "no error")"])
-        #expect(url?.hasPrefix("https://claude.com/") == true)
+        // Claude Code prints one or the other of its own hosts, by version.
+        #expect(["https://claude.com/cai/oauth/authorize", "https://claude.ai/oauth/authorize"]
+            .contains(url?.split(separator: "?").first.map(String.init)))
         #expect(listed == ["default", "codex", "e2e-probe"])
         #expect(removed.error == nil)
         #expect(try await client.usage().map(\.account) == ["default", "codex"])
