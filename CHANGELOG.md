@@ -3,7 +3,7 @@
 What changes for people and apps that use agent-link, newest first. [The protocol's stability
 note](docs/protocol.md#stability) says what each kind of version may change.
 
-## 0.1.0 (unreleased)
+## 0.1.0 - 2026-12-25
 
 The first version.
 
