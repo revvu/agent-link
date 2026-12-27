@@ -117,6 +117,9 @@ import Testing
         var ends: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)
         close(ends[1])
+        // A program another test is starting holds this end too until it runs; the end of the stream says none does.
+        var byte: UInt8 = 0
+        try #require(read(ends[0], &byte, 1) == 0)
         let line = SocketLine(fd: ends[0])
         defer { line.close() }
         #expect(!line.write(try Wire.line(Request(id: "x1", call: .accounts))))
