@@ -145,9 +145,21 @@ func drain(_ stream: AsyncThrowingStream<Event, Error>) async -> (events: [Event
 
 func text(_ events: [Event]) -> String { events.filter { $0.event == .text }.compactMap(\.text).joined() }
 
+/// Starts a program and waits for its end without holding a thread: the daemon that answers it runs in this process,
+/// on the same few threads the tests do.
+func runToEnd(_ process: Process) async throws {
+    try await withCheckedThrowingContinuation { (ended: CheckedContinuation<Void, Error>) in
+        process.terminationHandler = { _ in ended.resume() }
+        do { try process.run() } catch {
+            process.terminationHandler = nil
+            ended.resume(throwing: error)
+        }
+    }
+}
+
 /// Runs a sign-in command as a person's shell does, with the stand-in as the claude on its PATH, typing `code` at the
 /// prompt. The exit status.
-func runInShell(_ h: Harness, _ command: String, code: String) throws -> Int32 {
+func runInShell(_ h: Harness, _ command: String, code: String) async throws -> Int32 {
     let bin = h.home.appendingPathComponent("bin")
     if !FileManager.default.fileExists(atPath: bin.path) {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
@@ -159,10 +171,10 @@ func runInShell(_ h: Harness, _ command: String, code: String) throws -> Int32 {
     shell.environment = ["PATH": bin.path + ":/usr/bin:/bin", "FAKE_CLAUDE_LOG": h.log.path]
     shell.standardInput = input
     shell.standardOutput = FileHandle.nullDevice
-    try shell.run()
+    // Written before the shell starts: one line fits the pipe's buffer.
     try input.fileHandleForWriting.write(contentsOf: Data((code + "\n").utf8))
     try input.fileHandleForWriting.close()
-    shell.waitUntilExit()
+    try await runToEnd(shell)
     return shell.terminationStatus
 }
 
@@ -171,6 +183,6 @@ func runInShell(_ h: Harness, _ command: String, code: String) throws -> Int32 {
 func connectClaude(_ h: Harness, _ name: String, code: String = "good") async throws -> [Event] {
     let events = try await h.client.collect(Request(id: h.client.nextID(), call: .connect, account: name, provider: "claude"))
     guard let command = events.first(where: { $0.event == .runCommand })?.command else { return events }
-    _ = try runInShell(h, command, code: code)
+    _ = try await runInShell(h, command, code: code)
     return events
 }

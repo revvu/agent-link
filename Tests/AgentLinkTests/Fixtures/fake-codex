@@ -70,13 +70,14 @@ if args[:1] == ["logout"]:
 if args[:1] != ["app-server"]:
     sys.exit(2)
 
-log("launch", cwd=os.getcwd(), has_api_key="OPENAI_API_KEY" in os.environ or "CODEX_API_KEY" in os.environ,
-    browser=os.environ.get("BROWSER"))
-
+# The launch line must not be visible before this stand-in can record a stop.
 def stopped(signum, frame):
     log("ended", signal=signum)
     os._exit(0)
 signal.signal(signal.SIGTERM, stopped)
+
+log("launch", cwd=os.getcwd(), has_api_key="OPENAI_API_KEY" in os.environ or "CODEX_API_KEY" in os.environ,
+    browser=os.environ.get("BROWSER"))
 
 lock = threading.Lock()
 def out(obj):

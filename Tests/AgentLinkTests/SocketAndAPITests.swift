@@ -116,9 +116,16 @@ import Testing
     @Test func aWriteAfterTheOtherEndClosedFailsAndTheProcessGoesOn() throws {
         var ends: [Int32] = [-1, -1]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)
-        close(ends[1])
         let line = SocketLine(fd: ends[0])
         defer { line.close() }
+        // The read below gives up after 5 s by itself, as the suite's time limit cannot end it. Set while the other
+        // end is open: macOS refuses it afterwards.
+        var wait = timeval(tv_sec: 5, tv_usec: 0)
+        try #require(setsockopt(ends[0], SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size)) == 0)
+        close(ends[1])
+        // A program another test is starting holds that end too until it runs; the end of the stream says none does.
+        var byte: UInt8 = 0
+        try #require(read(ends[0], &byte, 1) == 0)
         #expect(!line.write(try Wire.line(Request(id: "x1", call: .accounts))))
     }
 }

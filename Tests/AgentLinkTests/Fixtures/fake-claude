@@ -69,16 +69,18 @@ if args[:1] == ["auth"]:
         sys.exit(0)
     sys.exit(2)
 
-log("launch", argv=args, cwd=os.getcwd(), has_api_key="ANTHROPIC_API_KEY" in os.environ,
-    has_auth_token="ANTHROPIC_AUTH_TOKEN" in os.environ,
-    auto_memory_off=os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
-    max_thinking=os.environ.get("MAX_THINKING_TOKENS"))
-
+# Ready to record a stop before the launch line says it runs: a test stops it as soon as it reads that line.
 def stopped(signum, frame):
     log("ended", signal=signum)
     os._exit(0)
 
 signal.signal(signal.SIGTERM, stopped)
+
+log("launch", argv=args, cwd=os.getcwd(), has_api_key="ANTHROPIC_API_KEY" in os.environ,
+    has_auth_token="ANTHROPIC_AUTH_TOKEN" in os.environ,
+    auto_memory_off=os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+    max_thinking=os.environ.get("MAX_THINKING_TOKENS"))
+
 interrupted = threading.Event()
 messages = []
 arrived = threading.Condition()
