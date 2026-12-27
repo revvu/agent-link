@@ -70,7 +70,7 @@ if args[:1] == ["logout"]:
 if args[:1] != ["app-server"]:
     sys.exit(2)
 
-# Ready to record a stop before the launch line says it runs: a test stops it as soon as it reads that line.
+# The launch line must not be visible before this stand-in can record a stop.
 def stopped(signum, frame):
     log("ended", signal=signum)
     os._exit(0)
