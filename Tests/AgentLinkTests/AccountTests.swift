@@ -30,7 +30,7 @@ import Testing
         #expect(h.logged("auth").filter { ($0["argv"] as? [String]) == ["auth", "login"] }.isEmpty)
         #expect(try await h.client.accounts().last == AccountInfo(name: "work", provider: "claude", status: "signed_out",
                                                                   setup: "Run in a terminal: " + command))
-        #expect(try runInShell(h, command, code: "good") == 0)
+        #expect(try await runInShell(h, command, code: "good") == 0)
         #expect(try await h.client.accounts().last == AccountInfo(name: "work", provider: "claude", status: "ready"))
         // A session on it runs with its folder.
         _ = try await h.client.open(model: "claude-haiku-5-5", account: "work")
@@ -39,11 +39,11 @@ import Testing
     }
 
     // The command is typed into a shell, so a home whose path holds a space and an apostrophe must survive it.
-    @Test func theSignInCommandNamesTheFolderWhateverItsPathHolds() throws {
+    @Test func theSignInCommandNamesTheFolderWhateverItsPathHolds() async throws {
         let h = try Harness()
         let folder = h.home.appendingPathComponent("it's a home")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        #expect(try runInShell(h, ClaudeCode.signInCommand(configDir: folder), code: "good") == 0)
+        #expect(try await runInShell(h, ClaudeCode.signInCommand(configDir: folder), code: "good") == 0)
         #expect(h.logged("auth").map { $0["config_dir"] as? String } == [folder.path])
     }
 

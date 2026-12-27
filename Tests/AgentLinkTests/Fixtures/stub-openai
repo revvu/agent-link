@@ -11,7 +11,7 @@ It prints the port it listens on as its first line. argv[1]: reply mode, one of
                      drops
   redirect-remote    a 307 to plain http on a host that is not this Mac (.invalid, so nothing could answer there)
   redirect-local     a 307 to /v1/redirected on this same loopback server, which then answers as ok"""
-import hashlib, http.server, json, sys
+import hashlib, http.server, json, socketserver, sys
 
 mode, log_path = sys.argv[1], sys.argv[2]
 
@@ -56,6 +56,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         self.wfile.write(b"data: [DONE]\n\n")
 
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+class Server(http.server.HTTPServer):
+    # HTTPServer names itself by a reverse lookup of its address, which takes over half a minute on GitHub's macOS
+    # runners; a test waiting on the port then holds one of the few threads the other tests run on.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+server = Server(("127.0.0.1", 0), Handler)
 print(server.server_address[1], flush=True)
 server.serve_forever()

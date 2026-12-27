@@ -17,7 +17,7 @@ private func example(_ title: String, _ language: String) throws -> String {
 
 /// Runs a program to its end with `input` on its standard input.
 private func run(_ program: String, _ arguments: [String], input: String = "",
-                 environment: [String: String] = [:]) throws -> (status: Int32, output: String, error: String) {
+                 environment: [String: String] = [:]) async throws -> (status: Int32, output: String, error: String) {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("al-run-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -35,8 +35,7 @@ private func run(_ program: String, _ arguments: [String], input: String = "",
     process.standardInput = try FileHandle(forReadingFrom: inFile)
     process.standardOutput = try FileHandle(forWritingTo: outFile)
     process.standardError = try FileHandle(forWritingTo: errorFile)
-    try process.run()
-    process.waitUntilExit()
+    try await runToEnd(process)
     return (process.terminationStatus, try String(contentsOf: outFile, encoding: .utf8),
             try String(contentsOf: errorFile, encoding: .utf8))
 }
@@ -44,7 +43,7 @@ private func run(_ program: String, _ arguments: [String], input: String = "",
 // Intent: the app guide's Swift and Python examples run as they are written, and
 // agent-link --version names the version the changelog describes.
 @Suite(.serialized, .timeLimit(.minutes(2))) struct GuideTests {
-    @Test func theSwiftExampleChatsInOneWarmSession() throws {
+    @Test func theSwiftExampleChatsInOneWarmSession() async throws {
         let h = try Harness()
         let build = h.home.appendingPathComponent("chat")
         try FileManager.default.createDirectory(at: build, withIntermediateDirectories: true)
@@ -53,16 +52,16 @@ private func run(_ program: String, _ arguments: [String], input: String = "",
         let library = try FileManager.default.contentsOfDirectory(
             at: repository.appendingPathComponent("Sources/AgentLink"), includingPropertiesForKeys: nil)
             .map(\.path).filter { $0.hasSuffix(".swift") }
-        let built = try run("/usr/bin/swiftc", [
+        let built = try await run("/usr/bin/swiftc", [
             "-swift-version", "5", "-parse-as-library", "-emit-library", "-static", "-emit-module", "-module-name", "AgentLink",
             "-emit-module-path", build.path + "/AgentLink.swiftmodule", "-o", build.path + "/libAgentLink.a"] + library)
         #expect(built.status == 0, "\(built.error)")
         // Swift 6, as a new package made from the guide compiles it.
-        let linked = try run("/usr/bin/swiftc", [
+        let linked = try await run("/usr/bin/swiftc", [
             "-swift-version", "6", "-I", build.path, "-L", build.path, "-lAgentLink", "-o", build.path + "/chat", main.path])
         #expect(linked.status == 0, "\(linked.error)")
 
-        let chat = try run(build.path + "/chat", [], input: "first\nsecond\n\n", environment: ["AGENT_LINK_HOME": h.home.path])
+        let chat = try await run(build.path + "/chat", [], input: "first\nsecond\n\n", environment: ["AGENT_LINK_HOME": h.home.path])
         #expect(chat.status == 0)
         #expect(chat.output == """
             Ask something. An empty line ends the chat.
@@ -77,7 +76,7 @@ private func run(_ program: String, _ arguments: [String], input: String = "",
         let h = try Harness()
         let script = h.home.appendingPathComponent("notes.py")
         try example("Python", "python").write(to: script, atomically: true, encoding: .utf8)
-        let asked = try run("/usr/bin/env", ["python3", script.path, "Where is the spare key?"],
+        let asked = try await run("/usr/bin/env", ["python3", script.path, "Where is the spare key?"],
                             environment: ["AGENT_LINK_HOME": h.home.path])
         #expect(asked.status == 0, "\(asked.error)")
         #expect(asked.output == "Reply to: Where is the spare key?.\n")
@@ -93,7 +92,7 @@ private func run(_ program: String, _ arguments: [String], input: String = "",
             return
         }
         #expect(try after("--allowedTools") == "mcp__notes__read_note")
-        let served = try run(command, arguments.compactMap { if case .string(let s) = $0 { s } else { nil } }, input: """
+        let served = try await run(command, arguments.compactMap { if case .string(let s) = $0 { s } else { nil } }, input: """
             {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}
             {"jsonrpc":"2.0","method":"notifications/initialized"}
             {"jsonrpc":"2.0","id":1,"method":"tools/list"}
